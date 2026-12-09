@@ -15,25 +15,25 @@ A production-grade, Windows 11 personal academic productivity system that unifie
 ## Key Features
 
 - **Canvas LMS Collector (Token Auth):**
-  - Syncs favorite/active semester courses, assignments (converted to `Asia/Seoul`), announcements, and course files from `/files`, `/modules`, and announcement attachments.
+  - Syncs favorite/active semester courses, online assignments (filtering out `none`/`not_graded`/`on_paper` placeholders and converting to `Asia/Seoul`), announcements, and course files from `/files`, `/modules`, and announcement attachments.
   - Handles per-course restricted `/files` tabs (`HTTP 401`/`403` permission denied) gracefully via fallback discovery while failing fast with `AUTH_EXPIRED` on invalid tokens.
-  - Sanitizes Windows NTFS folder/file names (stripping emojis and illegal characters) and downloads materials idempotently into `<ObsidianVault>/02-Areas/<Course>/materials/`.
+  - Sanitizes Windows NTFS folder/file names (stripping emojis and illegal characters), enforces streaming size limits, and downloads materials idempotently into `<ObsidianVault>/02-Areas/<Course>/materials/`.
 - **Google Calendar & Gmail Sync:**
-  - Upserts assignment deadlines into a dedicated secondary calendar (`"LMS Deadlines"`), prefixing completed items with `[DONE]` and updating moved deadlines without creating duplicates.
-  - Reads busy blocks across selected calendars for daily time-blocking.
+  - Batch-syncs assignment deadlines into a dedicated secondary calendar (`"LMS Deadlines"`) without N+1 API calls, prefixing completed items with `[DONE]`, updating moved deadlines, and cleaning up orphan LMS-managed events.
+  - Reads busy blocks across selected calendars for daily time-blocking, and guards background `pythonw.exe` runs against hanging on expired OAuth tokens (re-authorize explicitly via `--auth-google`).
   - Syncs unread/important university emails in read-only mode (`gmail.readonly`) into SQLite.
 - **Obsidian PARA Isolation:**
-  - Atomically generates/updates **only** `<ObsidianVault>/LMS_Dashboard.md` with overdue/upcoming deadlines, top 20 announcements (with urgent flags and AI summaries), Obsidian wikilinks to downloaded materials, and sync metadata. User notes are never modified.
+  - Atomically generates/updates **only** `<ObsidianVault>/LMS_Dashboard.md` in an urgency-first, present/future view (`show_overdue: false`, `urgent_within_hours: 48`, `recent_items_days: 7`) with remaining-time tags, recent announcements & emails, Obsidian wikilinks to downloaded materials, and sync metadata. User notes are never modified.
 - **Document Parser & Gemini AI Summarizer:**
-  - Extracts text from `.pdf` (capped at `max_pdf_pages_for_ai`), `.docx`, and `.pptx` into `data/extracted_text/` with SHA-256 hash delta caching (gracefully skipping `.hwp`/`.hwpx`/`.xlsx`/`.zip`).
-  - Summarizes Korean/English announcements and assignment descriptions into structured Vietnamese summaries (`Yêu cầu cốt lõi`, grounded `Hạn chót` from SQLite, `Việc cần làm tiếp theo`) using `gemini-3.5-flash-lite` with configurable inter-request delay and resumable `429` exponential backoff.
+  - Extracts text from `.pdf` (capped at `max_pdf_pages_for_ai`), `.docx`, `.pptx`, `.xlsx`, `.hwpx`, `.csv`, `.ipynb`, `.txt`, `.md`, and `.py` into `data/extracted_text/` with SHA-256 hash delta caching (gracefully skipping legacy binary `.hwp`/`.zip`).
+  - Summarizes Korean/English announcements and open assignments into structured Vietnamese summaries (`Yêu cầu cốt lõi`, grounded `Hạn chót` from SQLite, `Việc cần làm tiếp theo`) using `gemini-3.5-flash-lite` with a shared per-run budget, configurable inter-request delay, and exponential backoff for both `429` and transient `5xx`/timeout errors.
 - **KST Daily Planner & Local MCP Server:**
-  - Computes real KST free time blocks between calendar events (`09:00`–`22:00`) and generates grounded **Morning Briefs** and **Evening Reviews** stored in `daily_briefs`.
-  - Exposes 7 strictly read-only, grounded tools over stdio via `src/agent/mcp_server.py`.
-- **Telegram Bot, Proactive Alerts & Windows 11 Automation:**
-  - Standalone `--notify` alerts for new urgent announcements, `<48h` pending assignments, and unread important emails (`notified_at` guarantees zero duplicate alerts).
-  - Whitelisted Telegram bot (`TELEGRAM_ALLOWED_CHAT_ID`) with `/today`, `/deadlines`, `/brief`, `/sync`, grounded Vietnamese Q&A, and a PID lock (`data/bot.lock`) preventing `409 Conflict`.
-  - Windowless `pythonw.exe` background scheduling via Windows Task Scheduler (`scripts/install_tasks.ps1`).
+  - Computes real remaining KST free time blocks between calendar events (`09:00`–`22:00`, clamped to current time mid-day) and generates grounded **Morning Briefs** and **Evening Reviews** stored in `daily_briefs`.
+  - Exposes 7 strictly read-only, grounded tools over stdio via `src/agent/mcp_server.py` with keyword-scored material search.
+- **Telegram Bot, Voice Q&A, Proactive Alerts & Windows 11 Automation:**
+  - Standalone `--notify` alerts with HTML formatting, burst digest grouping (4+ items), per-item fault isolation, `notified_at` idempotency, and cooldown-throttled system alerts when Canvas or Google OAuth tokens expire.
+  - Whitelisted Telegram bot (`TELEGRAM_ALLOWED_CHAT_ID`) with `/today`, `/deadlines`, `/brief`, `/sync`, grounded Vietnamese text & **voice/audio** Q&A, generous timeouts + `bootstrap_retries=-1`, and atomic PID-reuse-safe locks (`data/bot.lock`, `data/sync.lock`).
+  - Windowless `pythonw.exe` background scheduling via Windows Task Scheduler (`scripts/install_tasks.ps1`) synced 15 minutes before Morning Brief (`07:15`) and Evening Review (`21:15`).
 
 ---
 
@@ -89,15 +89,17 @@ ai-manager/
 │   └── uninstall_tasks.ps1        # Remove all Windows Scheduled Tasks
 ├── src/
 │   ├── config.py                  # Typed YAML + dotenv configuration loader
+│   ├── locks.py                   # Atomic cross-process PID locks (PID-reuse safe)
 │   ├── logger.py                  # Rotating file logger safe for pythonw.exe
 │   ├── collectors/
 │   │   ├── lms_auth.py            # Canvas Bearer token auth & 401/403 verification
 │   │   ├── lms_sync.py            # Canvas courses, assignments, announcements, files
-│   │   ├── gcal_sync.py           # Google Calendar deadline upsert & date lookup
+│   │   ├── gcal_sync.py           # Batch Google Calendar deadline upsert & orphan cleanup
 │   │   └── gmail_sync.py          # Read-only Gmail academic email collector
 │   ├── processors/
-│   │   ├── doc_parser.py          # PDF/DOCX/PPTX text extractor + SHA-256 cache
-│   │   └── summarizer.py          # Gemini Vietnamese summarizer with 429 backoff
+│   │   ├── doc_parser.py          # PDF/DOCX/PPTX/XLSX/HWPX/CSV/IPYNB/Text extractor + SHA-256 cache
+│   │   ├── gemini_client.py       # Shared Gemini client + 429/5xx exponential backoff
+│   │   └── summarizer.py          # Gemini Vietnamese summarizer with shared run budget
 │   ├── storage/
 │   │   ├── db.py                  # SQLite SSOT schema, migrations v1-v3, upserts
 │   │   └── obsidian.py            # Atomic LMS_Dashboard.md generator
@@ -106,9 +108,9 @@ ai-manager/
 │   │   ├── planner.py             # KST free-block calculation + Morning/Evening briefs
 │   │   └── mcp_server.py          # Local read-only MCP stdio server (7 tools)
 │   └── bot/
-│       ├── notifier.py            # Standalone proactive Telegram alerts
-│       └── telegram_bot.py        # Whitelisted bot handlers & PID lock
-└── tests/                         # Pytest unit & integration suite (45 tests)
+│       ├── notifier.py            # Proactive HTML Telegram alerts, digests & system alerts
+│       └── telegram_bot.py        # Whitelisted bot handlers (text + voice/audio)
+└── tests/                         # Pytest unit & integration suite (65 tests)
 ```
 
 ---
@@ -148,8 +150,8 @@ Set `paths.obsidian_vault` to your Windows Obsidian vault path using single quot
 2. Create an OAuth 2.0 **Desktop app** client and save the JSON to `config/google_credentials.json`.
 3. Run once interactively to authorize and cache `config/google_token.json`:
    ```powershell
-   .\.venv\Scripts\python.exe scripts\run_sync.py --only gcal
-   .\.venv\Scripts\python.exe scripts\run_sync.py --only gmail
+   .\.venv\Scripts\python.exe scripts\run_sync.py --only gcal --auth-google
+   .\.venv\Scripts\python.exe scripts\run_sync.py --only gmail --auth-google
    ```
 
 ### 5. Run Dry-Run & First Sync
@@ -170,6 +172,7 @@ Set `paths.obsidian_vault` to your Windows Obsidian vault path using single quot
 | `python scripts/run_sync.py` | Run full pipeline (`lms -> gcal -> gmail -> parse -> summarize -> obsidian`) |
 | `python scripts/run_sync.py --notify` | Full pipeline + push proactive Telegram alerts |
 | `python scripts/run_sync.py --only <step>` | Run one stage: `lms`, `gcal`, `gmail`, `parse`, `summarize`, `obsidian`, `notify` |
+| `python scripts/run_sync.py --only gcal --auth-google` | Interactively authorize or refresh Google Calendar/Gmail OAuth2 token |
 | `python scripts/run_sync.py --brief morning [--send-telegram]` | Generate (and optionally push) today's Morning Brief |
 | `python scripts/run_sync.py --brief evening [--send-telegram]` | Generate (and optionally push) today's Evening Review |
 | `python scripts/run_bot.py` | Start interactive Telegram bot (PID-locked via `data/bot.lock`) |
@@ -181,11 +184,11 @@ Set `paths.obsidian_vault` to your Windows Obsidian vault path using single quot
 | Command / Input | Behavior |
 | --- | --- |
 | `/start`, `/help` | Display command menu |
-| `/today` | Today's KST calendar events + overdue/due-today deadlines |
-| `/deadlines` | Overdue and next 7 days assignments |
+| `/today` | Urgent `<48h` items, ongoing/upcoming KST calendar events, and future deadlines |
+| `/deadlines` | Present & upcoming unsubmitted assignments sorted urgency-first |
 | `/brief` | Morning Brief (before 17:00 KST) or Evening Review (from 17:00 KST) |
-| `/sync` | Trigger full background sync pipeline and report summary |
-| *Plain text* | Grounded Q&A over SQLite deadlines, announcements, emails, schedule, and course materials |
+| `/sync` | Trigger full background sync pipeline (cross-process locked) and report per-stage summary |
+| *Plain text / Voice / Audio* | Grounded Vietnamese Q&A over SQLite deadlines, announcements, emails, schedule, and course materials |
 
 ---
 
@@ -223,7 +226,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\install_tasks.ps1
 
 | Task Name | Schedule | Action |
 | --- | --- | --- |
-| `AIManager_Sync` | Every 2 hours (`08:00`–`22:00` daily) | `scripts\run_sync.py --notify` |
+| `AIManager_Sync` | Every 2 hours (`07:15`–`21:15` daily, 15m before briefs) | `scripts\run_sync.py --notify` |
 | `AIManager_MorningBrief` | Daily at `07:30` | `scripts\run_sync.py --brief morning --send-telegram` |
 | `AIManager_EveningReview` | Daily at `21:30` | `scripts\run_sync.py --brief evening --send-telegram` |
 | `AIManager_TelegramBot` | At user logon | `scripts\run_bot.py` |

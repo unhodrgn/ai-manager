@@ -14,6 +14,7 @@ paths:
   google_token: 'config\google_token.json'
   extracted_text_dir: 'data\extracted_text'
   bot_lock_file: 'data\bot.lock'
+  sync_lock_file: 'data\sync.lock'
 
 lms:
   base_url: "https://canvas.ssu.ac.kr"
@@ -28,6 +29,9 @@ lms:
   announcements_lookback_days: 180
   download_materials: true
   max_file_size_mb: 100
+  show_overdue: false
+  urgent_within_hours: 48
+  recent_items_days: 7
 
 sync:
   max_pdf_pages_for_ai: 15

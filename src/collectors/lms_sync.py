@@ -120,23 +120,45 @@ def convert_to_timezone(iso_str: str | None, tz_name: str = "Asia/Seoul") -> str
         return None
 
     normalized = f"{raw[:-1]}+00:00" if raw.endswith("Z") else raw
-    dt = datetime.fromisoformat(normalized)
+    try:
+        dt = datetime.fromisoformat(normalized)
+    except ValueError:
+        logger.warning("Unable to parse ISO timestamp '%s'; treating as None.", raw)
+        return None
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
 
     return dt.astimezone(ZoneInfo(tz_name)).isoformat()
 
 
+_NON_ONLINE_SUBMISSION_TYPES = frozenset({"none", "not_graded", "on_paper"})
+
+
+def is_non_online_assignment(assignment_payload: dict[str, Any]) -> bool:
+    """Return True if submission_types only contains non-online/placeholder types."""
+    raw_types = assignment_payload.get("submission_types")
+    if not isinstance(raw_types, (list, tuple, set)):
+        return False
+    cleaned = [str(t).strip().lower() for t in raw_types if str(t).strip()]
+    if not cleaned:
+        return False
+    return all(t in _NON_ONLINE_SUBMISSION_TYPES for t in cleaned)
+
+
 def is_submission_completed(assignment_payload: dict[str, Any]) -> int:
-    """Return 1 if an assignment payload reflects a completed/pending submission, else 0."""
+    """Return 1 if an assignment payload reflects a completed, graded, or excused submission."""
     submission = assignment_payload.get("submission")
     if not isinstance(submission, dict):
         return 0
 
-    workflow_state = str(submission.get("workflow_state") or "").lower()
+    workflow_state = str(submission.get("workflow_state") or "").strip().lower()
     if workflow_state in {"submitted", "graded", "pending_review"}:
         return 1
     if submission.get("submitted_at"):
+        return 1
+    if submission.get("score") is not None:
+        return 1
+    if submission.get("excused") is True:
         return 1
     return 0
 
@@ -498,6 +520,17 @@ class LMSSyncer:
             if not aid or not title:
                 continue
 
+            if is_non_online_assignment(item):
+                logger.debug(
+                    "Skipping non-online assignment %s ('%s') with submission_types=%s.",
+                    aid,
+                    title,
+                    item.get("submission_types"),
+                )
+                if not dry_run and self.db is not None:
+                    self.db.delete_assignment(aid)
+                continue
+
             summary.assignments_seen += 1
             due_at = convert_to_timezone(item.get("due_at"), tz_name)
             last_updated = convert_to_timezone(item.get("updated_at"), tz_name)
@@ -778,10 +811,22 @@ class LMSSyncer:
 
         target_path.parent.mkdir(parents=True, exist_ok=True)
         part_path = target_path.with_name(target_path.name + ".part")
+        max_bytes = max(0, int(self.settings.lms.max_file_size_mb)) * 1024 * 1024
+        bytes_written = 0
         try:
             with part_path.open("wb") as fh:
                 for chunk in response.iter_content(chunk_size=65_536):
                     if chunk:
+                        bytes_written += len(chunk)
+                        if max_bytes > 0 and bytes_written > max_bytes:
+                            logger.warning(
+                                "Aborting download for %s: streamed size exceeded %d MB limit.",
+                                resource_label or target_path.name,
+                                self.settings.lms.max_file_size_mb,
+                            )
+                            fh.close()
+                            part_path.unlink(missing_ok=True)
+                            return False
                         fh.write(chunk)
             part_path.replace(target_path)
             return True

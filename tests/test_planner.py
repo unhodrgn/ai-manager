@@ -182,3 +182,178 @@ def test_generate_morning_and_evening_briefs_and_fallback(tmp_path: Path) -> Non
         fallback_morning = planner_no_gcal.generate_morning_brief("2026-12-10", dry_run=True)
         assert "2026-12-10 KST" in fallback_morning
         assert db.get_daily_brief("2026-12-10") is None
+
+
+def test_planner_context_excludes_overdue_and_ended_events_and_sorts_urgent_first(
+    tmp_path: Path,
+) -> None:
+    from datetime import datetime, timedelta
+    from zoneinfo import ZoneInfo
+
+    settings = _make_settings(tmp_path)
+    tz = ZoneInfo("Asia/Seoul")
+    now_kst = datetime(2026, 12, 10, 12, 0, tzinfo=tz)
+
+    fake_genai = FakePlannerGenAI()
+    fake_gcal = FakeGCalSyncer(
+        events=[
+            {
+                "summary": "Ended Breakfast Meeting",
+                "start": "2026-12-10T09:00:00+09:00",
+                "end": "2026-12-10T10:00:00+09:00",
+                "all_day": False,
+            },
+            {
+                "summary": "Ongoing Lecture",
+                "start": "2026-12-10T11:30:00+09:00",
+                "end": "2026-12-10T13:00:00+09:00",
+                "all_day": False,
+            },
+            {
+                "summary": "Evening Study",
+                "start": "2026-12-10T18:00:00+09:00",
+                "end": "2026-12-10T19:00:00+09:00",
+                "all_day": False,
+            },
+        ]
+    )
+
+    with Database(settings.paths.database) as db:
+        db.initialize()
+        db.upsert_course("101", "CS101", "Cloud Computing", "2026-2", tmp_path / "Cloud")
+        db.upsert_assignment(
+            assignment_id="past",
+            course_id="101",
+            title="Past Overdue",
+            due_at=(now_kst - timedelta(days=1)).isoformat(),
+            submitted=0,
+            html_url=None,
+            description_raw="",
+            last_updated=now_kst.isoformat(),
+        )
+        db.upsert_assignment(
+            assignment_id="u_late",
+            course_id="101",
+            title="Urgent 30h",
+            due_at=(now_kst + timedelta(hours=30)).isoformat(),
+            submitted=0,
+            html_url=None,
+            description_raw="",
+            last_updated=now_kst.isoformat(),
+        )
+        db.upsert_assignment(
+            assignment_id="u_soon",
+            course_id="101",
+            title="Urgent 5h",
+            due_at=(now_kst + timedelta(hours=5)).isoformat(),
+            submitted=0,
+            html_url=None,
+            description_raw="",
+            last_updated=now_kst.isoformat(),
+        )
+        db.upsert_assignment(
+            assignment_id="future_5d",
+            course_id="101",
+            title="Future 5d",
+            due_at=(now_kst + timedelta(days=5)).isoformat(),
+            submitted=0,
+            html_url=None,
+            description_raw="",
+            last_updated=now_kst.isoformat(),
+        )
+
+        planner = DailyPlanner(
+            settings=settings,
+            db=db,
+            gcal_syncer=fake_gcal,  # type: ignore[arg-type]
+            client=fake_genai,
+            now_fn=lambda: now_kst,
+        )
+        planner.generate_morning_brief("2026-12-10", dry_run=True)
+
+        ctx = json.loads(fake_genai.calls[0]["contents"])
+        assert [ev["summary"] for ev in ctx["busy_events"]] == [
+            "Ongoing Lecture",
+            "Evening Study",
+        ]
+        assert [d["title"] for d in ctx["urgent_deadlines"]] == ["Urgent 5h", "Urgent 30h"]
+        assert ctx["urgent_deadlines"][0]["remaining_time"] == "còn 5h"
+        assert [d["title"] for d in ctx["upcoming_deadlines"]] == ["Future 5d"]
+        assert all(d["title"] != "Past Overdue" for d in ctx["pending_deadlines"])
+        # At 12:00 KST, elapsed morning (09:00-11:30) must NOT be reported as free
+        assert ctx["free_blocks_kst"] == [
+            {"start": "13:00", "end": "18:00", "duration_minutes": 300},
+            {"start": "19:00", "end": "22:00", "duration_minutes": 180},
+        ]
+
+
+def test_compute_free_blocks_clamps_elapsed_hours_with_not_before() -> None:
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    tz = ZoneInfo("Asia/Seoul")
+    events = [
+        {
+            "summary": "Afternoon Lab",
+            "start": "2026-12-10T16:00:00+09:00",
+            "end": "2026-12-10T18:00:00+09:00",
+            "all_day": False,
+        }
+    ]
+    blocks = compute_free_blocks(
+        date(2026, 12, 10),
+        events,
+        workday_start_hour=9,
+        workday_end_hour=22,
+        min_block_minutes=30,
+        not_before=datetime(2026, 12, 10, 14, 7, tzinfo=tz),
+    )
+    assert blocks == [
+        {"start": "14:10", "end": "16:00", "duration_minutes": 110},
+        {"start": "18:00", "end": "22:00", "duration_minutes": 240},
+    ]
+
+    # After workday end -> no free blocks left
+    late_blocks = compute_free_blocks(
+        date(2026, 12, 10),
+        events,
+        workday_start_hour=9,
+        workday_end_hour=22,
+        min_block_minutes=30,
+        not_before=datetime(2026, 12, 10, 22, 15, tzinfo=tz),
+    )
+    assert late_blocks == []
+
+
+def test_planner_retries_transient_503_on_generate_morning_brief(tmp_path: Path) -> None:
+    settings = _make_settings(tmp_path)
+    sleep_delays: list[float] = []
+
+    class _FlakyPlannerGenAI:
+        def __init__(self) -> None:
+            self.attempts = 0
+            parent = self
+
+            class _Models:
+                def generate_content(self, *, model: str, contents: str, config: Any) -> _FakeResponse:
+                    parent.attempts += 1
+                    if parent.attempts == 1:
+                        raise RuntimeError("503 UNAVAILABLE. high demand")
+                    return _FakeResponse("## 🌅 Tổng quan hôm nay (2026-12-10 KST)\nRecovered!")
+
+            self.models = _Models()
+
+    with Database(settings.paths.database) as db:
+        db.initialize()
+        flaky = _FlakyPlannerGenAI()
+        planner = DailyPlanner(
+            settings=settings,
+            db=db,
+            gcal_syncer=FakeGCalSyncer(),  # type: ignore[arg-type]
+            client=flaky,
+            sleep_fn=sleep_delays.append,
+        )
+        result = planner.generate_morning_brief("2026-12-10", dry_run=True)
+        assert "Recovered!" in result
+        assert flaky.attempts == 2
+        assert sleep_delays == [5.0]

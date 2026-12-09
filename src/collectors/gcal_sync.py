@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+import sys
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
 from html import unescape
@@ -30,6 +31,20 @@ class GoogleCredentialsMissingError(Exception):
     """Raised when config/google_credentials.json is missing and no valid token exists."""
 
 
+class GoogleAuthExpiredError(Exception):
+    """Raised when Google OAuth2 token refresh fails or interactive auth is unavailable."""
+
+
+def _is_interactive_terminal() -> bool:
+    """Return True only when stdin and stdout are attached to an interactive TTY."""
+    if sys.stdin is None or sys.stdout is None:
+        return False
+    try:
+        return bool(sys.stdin.isatty() and sys.stdout.isatty())
+    except Exception:
+        return False
+
+
 @dataclass
 class GCalSyncSummary:
     """Structured summary of a Google Calendar sync run."""
@@ -40,6 +55,7 @@ class GCalSyncSummary:
     events_created: int = 0
     events_updated: int = 0
     events_skipped: int = 0
+    events_deleted: int = 0
     planned_actions: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
 
@@ -48,14 +64,19 @@ def load_google_credentials(
     credentials_path: Path,
     token_path: Path,
     scopes: tuple[str, ...] = GOOGLE_SCOPES,
+    interactive: bool | None = None,
 ) -> Any:
     """Load, refresh, or interactively authorize Google OAuth2 user credentials."""
+    from google.auth.exceptions import RefreshError
     from google.auth.transport.requests import Request
     from google.oauth2.credentials import Credentials
     from google_auth_oauthlib.flow import InstalledAppFlow
 
     creds: Any = None
     scope_list = list(scopes)
+    allow_interactive = (
+        _is_interactive_terminal() if interactive is None else bool(interactive)
+    )
 
     if token_path.exists():
         creds = Credentials.from_authorized_user_file(str(token_path), scope_list)
@@ -64,14 +85,33 @@ def load_google_credentials(
         return creds
 
     if creds and creds.expired and creds.refresh_token:
-        creds.refresh(Request())
-        _save_token_atomically(token_path, creds.to_json())
-        return creds
+        try:
+            creds.refresh(Request())
+            _save_token_atomically(token_path, creds.to_json())
+            return creds
+        except RefreshError as exc:
+            if not allow_interactive:
+                raise GoogleAuthExpiredError(
+                    f"Google OAuth token refresh failed ({exc}) in non-interactive mode. "
+                    "Re-authorize interactively with: "
+                    ".\\.venv\\Scripts\\python.exe scripts\\run_sync.py --only gcal --auth-google"
+                ) from exc
+            logger.warning(
+                "Google OAuth token refresh failed (%s); falling back to interactive login.",
+                exc,
+            )
 
     if not credentials_path.exists():
         raise GoogleCredentialsMissingError(
             f"Google OAuth credentials file not found at '{credentials_path}'. "
             "Download your Desktop OAuth client JSON from Google Cloud Console and save it there."
+        )
+
+    if not allow_interactive:
+        raise GoogleAuthExpiredError(
+            "Google OAuth token is missing or expired and interactive browser login is disabled "
+            "under background/pythonw execution. Re-authorize interactively with: "
+            ".\\.venv\\Scripts\\python.exe scripts\\run_sync.py --only gcal --auth-google"
         )
 
     flow = InstalledAppFlow.from_client_secrets_file(str(credentials_path), scope_list)
@@ -126,7 +166,7 @@ def _events_match(existing: dict[str, Any], desired: dict[str, Any], tz_name: st
 
 def _is_not_found_http_error(exc: Exception) -> bool:
     status = getattr(getattr(exc, "resp", None), "status", None)
-    return status == 404
+    return status in (404, 410)
 
 
 class GCalSyncer:
@@ -137,10 +177,12 @@ class GCalSyncer:
         settings: Settings,
         db: Database | None,
         service: Any | None = None,
+        interactive_auth: bool | None = None,
     ) -> None:
         self.settings = settings
         self.db = db
         self._service = service
+        self._interactive_auth = interactive_auth
 
     def _get_service(self) -> Any:
         if self._service is None:
@@ -150,6 +192,7 @@ class GCalSyncer:
                 credentials_path=self.settings.paths.google_credentials,
                 token_path=self.settings.paths.google_token,
                 scopes=GOOGLE_SCOPES,
+                interactive=self._interactive_auth,
             )
             self._service = build("calendar", "v3", credentials=creds, cache_discovery=False)
         return self._service
@@ -192,6 +235,30 @@ class GCalSyncer:
         logger.info("Created secondary Google Calendar '%s' (id=%s).", target_name, cal_id)
         return cal_id
 
+    def _list_calendar_events(
+        self, service: Any, calendar_id: str
+    ) -> list[dict[str, Any]]:
+        """Fetch all active events from a Google Calendar in a single paginated pass."""
+        events: list[dict[str, Any]] = []
+        page_token: str | None = None
+        while True:
+            resp = (
+                service.events()
+                .list(
+                    calendarId=calendar_id,
+                    showDeleted=False,
+                    pageToken=page_token,
+                )
+                .execute()
+            )
+            for ev in resp.get("items") or []:
+                if ev.get("status") != "cancelled":
+                    events.append(ev)
+            page_token = resp.get("nextPageToken")
+            if not page_token:
+                break
+        return events
+
     def sync(self, dry_run: bool = False) -> GCalSyncSummary:
         """Upsert all LMS assignments with due_at into the secondary LMS Deadlines calendar."""
         summary = GCalSyncSummary(dry_run=dry_run)
@@ -212,6 +279,24 @@ class GCalSyncer:
                     f"[GCAL] Create secondary calendar '{self.settings.google.calendar_name}'"
                 )
 
+            existing_events: list[dict[str, Any]] = (
+                self._list_calendar_events(service, cal_id) if cal_id else []
+            )
+            events_by_id: dict[str, dict[str, Any]] = {}
+            events_by_assignment_id: dict[str, dict[str, Any]] = {}
+            for ev in existing_events:
+                ev_id = str(ev.get("id") or "").strip()
+                if ev_id:
+                    events_by_id[ev_id] = ev
+                managed_aid = str(
+                    ((ev.get("extendedProperties") or {}).get("private") or {}).get(
+                        "lms_assignment_id"
+                    )
+                    or ""
+                ).strip()
+                if managed_aid and managed_aid not in events_by_assignment_id:
+                    events_by_assignment_id[managed_aid] = ev
+
             assignments = (
                 self.db.get_assignments_with_due_dates(active_courses_only=True)
                 if self.db is not None
@@ -219,12 +304,14 @@ class GCalSyncer:
             )
             tz_name = self.settings.app.timezone
             duration = timedelta(minutes=self.settings.google.default_event_duration_minutes)
+            active_assignment_ids: set[str] = set()
 
             for row in assignments:
                 aid = str(row["id"])
                 due_dt = _parse_iso_dt(row["due_at"], tz_name)
                 if due_dt is None:
                     continue
+                active_assignment_ids.add(aid)
                 start_dt = due_dt - duration
 
                 course_label = str(row["course_name"] or row["course_id"]).strip()
@@ -241,36 +328,15 @@ class GCalSyncer:
                 }
 
                 existing_event_id = str(row["gcal_event_id"] or "").strip() or None
-                existing_event: dict[str, Any] | None = None
+                existing_event: dict[str, Any] | None = (
+                    events_by_id.get(existing_event_id) if existing_event_id else None
+                )
 
-                if existing_event_id and cal_id:
-                    try:
-                        fetched = (
-                            service.events()
-                            .get(calendarId=cal_id, eventId=existing_event_id)
-                            .execute()
-                        )
-                        if fetched.get("status") != "cancelled":
-                            existing_event = fetched
-                    except Exception as exc:
-                        if not _is_not_found_http_error(exc):
-                            raise
-
-                if existing_event is None and cal_id:
-                    matches = (
-                        service.events()
-                        .list(
-                            calendarId=cal_id,
-                            privateExtendedProperty=f"lms_assignment_id={aid}",
-                            showDeleted=False,
-                        )
-                        .execute()
-                        .get("items")
-                        or []
-                    )
-                    if matches:
-                        existing_event = matches[0]
-                        existing_event_id = str(existing_event["id"])
+                if existing_event is None:
+                    matched_ev = events_by_assignment_id.get(aid)
+                    if matched_ev is not None:
+                        existing_event = matched_ev
+                        existing_event_id = str(matched_ev["id"])
                         if not dry_run and self.db is not None:
                             self.db.update_assignment_gcal_event_id(aid, existing_event_id)
 
@@ -305,20 +371,48 @@ class GCalSyncer:
                     self.db.update_assignment_gcal_event_id(aid, str(created["id"]))
                     summary.events_created += 1
 
+            # Clean up orphan LMS-managed events (e.g., removed non-online assignments or deactivated courses)
+            if cal_id and self.db is not None:
+                for ev in existing_events:
+                    ev_id = str(ev.get("id") or "").strip()
+                    managed_aid = str(
+                        ((ev.get("extendedProperties") or {}).get("private") or {}).get(
+                            "lms_assignment_id"
+                        )
+                        or ""
+                    ).strip()
+                    if not ev_id or not managed_aid or managed_aid in active_assignment_ids:
+                        continue
+                    ev_title = str(ev.get("summary") or ev_id)
+                    if dry_run:
+                        summary.events_deleted += 1
+                        summary.planned_actions.append(
+                            f"[GCAL] Delete orphan event '{ev_title}' (assignment={managed_aid})"
+                        )
+                        continue
+                    try:
+                        service.events().delete(calendarId=cal_id, eventId=ev_id).execute()
+                        summary.events_deleted += 1
+                    except Exception as exc:
+                        if not _is_not_found_http_error(exc):
+                            raise
+
             if not dry_run and self.db is not None and run_id is not None:
                 msg = (
                     f"created={summary.events_created}, "
                     f"updated={summary.events_updated}, "
-                    f"skipped={summary.events_skipped}"
+                    f"skipped={summary.events_skipped}, "
+                    f"deleted={summary.events_deleted}"
                 )
                 self.db.finish_sync_run(run_id, "SUCCESS", msg)
 
             logger.info(
-                "GCal sync completed (dry_run=%s): created=%d, updated=%d, skipped=%d",
+                "GCal sync completed (dry_run=%s): created=%d, updated=%d, skipped=%d, deleted=%d",
                 dry_run,
                 summary.events_created,
                 summary.events_updated,
                 summary.events_skipped,
+                summary.events_deleted,
             )
             return summary
 

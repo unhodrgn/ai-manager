@@ -38,6 +38,7 @@ class PathsSettings:
     google_token: Path = PROJECT_ROOT / "config" / "google_token.json"
     extracted_text_dir: Path = PROJECT_ROOT / "data" / "extracted_text"
     bot_lock_file: Path = PROJECT_ROOT / "data" / "bot.lock"
+    sync_lock_file: Path = PROJECT_ROOT / "data" / "sync.lock"
 
 
 @dataclass(frozen=True)
@@ -89,6 +90,9 @@ class LMSSettings:
     include_course_ids: tuple[str, ...] = field(default_factory=tuple)
     exclude_course_ids: tuple[str, ...] = field(default_factory=tuple)
     allowed_extensions: tuple[str, ...] = field(default_factory=tuple)
+    show_overdue: bool = False
+    urgent_within_hours: int = 48
+    recent_items_days: int = 7
 
 
 @dataclass(frozen=True)
@@ -188,6 +192,9 @@ def load_settings(
         bot_lock_file=_resolve_path(
             paths_raw.get("bot_lock_file", r"data\bot.lock")
         ),
+        sync_lock_file=_resolve_path(
+            paths_raw.get("sync_lock_file", r"data\sync.lock")
+        ),
     )
 
     base_url = str(lms_raw.get("base_url", "")).strip().rstrip("/")
@@ -227,6 +234,9 @@ def load_settings(
         include_course_ids=include_course_ids,
         exclude_course_ids=exclude_course_ids,
         allowed_extensions=_normalize_extensions(raw_extensions),
+        show_overdue=bool(lms_raw.get("show_overdue", False)),
+        urgent_within_hours=max(1, int(lms_raw.get("urgent_within_hours", 48))),
+        recent_items_days=max(1, int(lms_raw.get("recent_items_days", 7))),
     )
 
     raw_domains = google_raw.get("gmail_sender_domains")

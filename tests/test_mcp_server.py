@@ -138,8 +138,14 @@ def test_mcp_service_all_seven_read_only_tools(tmp_path: Path) -> None:
 
         svc = MCPService(settings=settings, db=db, gcal_syncer=_FakeGCal())  # type: ignore[arg-type]
 
-        deadlines_all = svc.get_deadlines(days_ahead=7, include_overdue=True)
-        assert deadlines_all["count"] == 2
+        # Default get_deadlines hides overdue items (show_overdue=False)
+        deadlines_default = svc.get_deadlines(days_ahead=7)
+        assert [d["id"] for d in deadlines_default["deadlines"]] == ["a_upcoming"]
+        assert deadlines_default["deadlines"][0]["is_urgent"] is True
+        assert deadlines_default["deadlines"][0]["remaining_time"].startswith("còn ")
+        # Explicit include_overdue=True still works if explicitly requested
+        deadlines_with_overdue = svc.get_deadlines(days_ahead=7, include_overdue=True)
+        assert deadlines_with_overdue["count"] == 2
         deadlines_no_overdue = svc.get_deadlines(days_ahead=7, include_overdue=False)
         assert [d["id"] for d in deadlines_no_overdue["deadlines"]] == ["a_upcoming"]
 
@@ -168,3 +174,53 @@ def test_mcp_service_all_seven_read_only_tools(tmp_path: Path) -> None:
         evening = svc.get_evening_review("2026-12-09")
         assert evening["found"] is True
         assert evening["evening_review_md"] == "## Evening Review"
+
+
+def test_mcp_keyword_search_handles_natural_language_and_missing_db_stays_readonly(
+    tmp_path: Path,
+) -> None:
+    settings = _make_settings(tmp_path)
+    tz = ZoneInfo("Asia/Seoul")
+    fixed_now = datetime(2026, 12, 10, 10, 0, tzinfo=tz)
+
+    # 1. Missing DB must NOT be created by read-only MCPService
+    assert not settings.paths.database.exists()
+    ro_svc = MCPService(settings=settings, now_fn=lambda: fixed_now)
+    assert ro_svc.get_deadlines()["count"] == 0
+    assert ro_svc.get_morning_brief()["date"] == "2026-12-10"
+    assert ro_svc.get_morning_brief()["found"] is False
+    assert not settings.paths.database.exists()
+
+    # 2. Natural-language Vietnamese question matches material via keyword scoring
+    with Database(settings.paths.database) as db:
+        db.initialize()
+        db.upsert_course("101", "CS101", "Algorithms", "2026-2", tmp_path / "Alg")
+        mat_path = tmp_path / "Alg" / "materials" / "week3_graphs.pdf"
+        db.upsert_material(
+            material_id="m_graph",
+            course_id="101",
+            file_name="week3_graphs.pdf",
+            remote_url="https://canvas.ssu.ac.kr/files/m_graph",
+            local_path=mat_path,
+            remote_updated_at=fixed_now.isoformat(),
+            downloaded_at=fixed_now.isoformat(),
+        )
+        cache_file = get_cached_text_path(settings.paths.extracted_text_dir, "m_graph")
+        cache_file.parent.mkdir(parents=True, exist_ok=True)
+        cache_file.write_text(
+            "Shortest path algorithms: Dijkstra and Bellman-Ford complexity analysis.",
+            encoding="utf-8",
+        )
+
+        svc = MCPService(settings=settings, db=db, now_fn=lambda: fixed_now)
+        res = svc.search_and_read_material(
+            "Slide môn Algorithms nói gì về Bellman-Ford vậy?"
+        )
+        assert res["count"] == 1
+        assert res["matches"][0]["file_name"] == "week3_graphs.pdf"
+        assert "Bellman-Ford" in (res["matches"][0]["text_snippet"] or "")
+
+        avail = svc.list_available_materials(limit=10)
+        assert len(avail) == 1
+        assert avail[0]["file_name"] == "week3_graphs.pdf"
+        assert "Dijkstra" in (avail[0]["preview"] or "")

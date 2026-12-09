@@ -6,14 +6,14 @@ import logging
 import os
 from collections import defaultdict
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
 from src.collectors.lms_sync import sanitize_windows_name
 from src.config import Settings
-from src.storage.db import Database
+from src.storage.db import Database, format_remaining_time, parse_iso_in_tz
 
 logger = logging.getLogger(__name__)
 
@@ -67,7 +67,11 @@ class ObsidianDashboardGenerator:
         self.settings = settings
         self.db = db
 
-    def generate(self, dry_run: bool = False) -> ObsidianSyncSummary:
+    def generate(
+        self,
+        dry_run: bool = False,
+        now: datetime | None = None,
+    ) -> ObsidianSyncSummary:
         """Render LMS_Dashboard.md from SQLite and write atomically unless dry_run=True."""
         target_path = (
             self.settings.paths.obsidian_vault / self.settings.paths.obsidian_dashboard_file
@@ -84,13 +88,37 @@ class ObsidianDashboardGenerator:
 
         try:
             tz_name = self.settings.app.timezone
-            now_kst = datetime.now(ZoneInfo(tz_name))
+            tz = ZoneInfo(tz_name)
+            now_kst = now.astimezone(tz) if now is not None else datetime.now(tz)
+            urgent_hours = self.settings.lms.urgent_within_hours
+            recent_days = self.settings.lms.recent_items_days
+            show_overdue = self.settings.lms.show_overdue
 
             active_courses = self.db.get_active_courses()
-            assignments = self.db.get_assignments_with_due_dates(active_courses_only=True)
-            announcements = self.db.get_latest_announcements(limit=20, active_courses_only=True)
+            assignments = self.db.get_upcoming_deadlines(
+                now=now_kst,
+                tz_name=tz_name,
+                show_overdue=show_overdue,
+                active_courses_only=True,
+            )
+            announcements = self.db.get_latest_announcements(
+                limit=20,
+                active_courses_only=True,
+                max_age_days=recent_days,
+                now=now_kst,
+                tz_name=tz_name,
+            )
+            emails = self.db.get_recent_emails(
+                limit=15,
+                max_age_days=recent_days,
+                now=now_kst,
+                tz_name=tz_name,
+            )
             materials = self.db.get_downloaded_materials(active_courses_only=True)
-            last_lms_sync = self.db.get_last_successful_sync_run("lms") or self.db.get_last_successful_sync_run()
+            last_lms_sync = (
+                self.db.get_last_successful_sync_run("lms")
+                or self.db.get_last_successful_sync_run()
+            )
 
             summary.active_courses_count = len(active_courses)
             summary.deadlines_count = len(assignments)
@@ -100,9 +128,12 @@ class ObsidianDashboardGenerator:
             markdown = self._render_markdown(
                 now_kst=now_kst,
                 tz_name=tz_name,
+                urgent_hours=urgent_hours,
+                recent_days=recent_days,
                 active_courses_count=len(active_courses),
                 assignments=assignments,
                 announcements=announcements,
+                emails=emails,
                 materials=materials,
                 last_sync=last_lms_sync,
             )
@@ -133,17 +164,68 @@ class ObsidianDashboardGenerator:
                 self.db.finish_sync_run(run_id, "FAILED", str(exc))
             raise
 
+    def _render_assignment_table(
+        self,
+        rows: list[tuple[datetime, Any]],
+        *,
+        now_kst: datetime,
+        tz_name: str,
+        urgent: bool,
+    ) -> list[str]:
+        lines = [
+            "| Course | Assignment | Due Date (KST) | Remaining | Link |",
+            "| --- | --- | --- | --- | --- |",
+        ]
+        for due_dt, row in rows:
+            course_name = _escape_md_cell(row["course_name"] or row["course_id"])
+            title = _escape_md_cell(row["title"])
+            summary_html = _format_summary_for_table(row["description_summary"])
+            assignment_cell = f"**{title}**<br>{summary_html}" if summary_html else title
+            due_display = _format_kst_datetime(row["due_at"], tz_name)
+            rem_label = (
+                f"🔥 {format_remaining_time(due_dt, now_kst)}"
+                if urgent
+                else f"⏳ {format_remaining_time(due_dt, now_kst)}"
+            )
+            html_url = str(row["html_url"] or "").strip()
+            link_cell = f"[Open]({html_url})" if html_url else "-"
+            lines.append(
+                f"| {course_name} | {assignment_cell} | {due_display} | {rem_label} | {link_cell} |"
+            )
+        return lines
+
     def _render_markdown(
         self,
         *,
         now_kst: datetime,
         tz_name: str,
+        urgent_hours: int,
+        recent_days: int,
         active_courses_count: int,
         assignments: list[Any],
         announcements: list[Any],
+        emails: list[Any],
         materials: list[Any],
         last_sync: Any,
     ) -> str:
+        urgent_cutoff = now_kst + timedelta(hours=urgent_hours)
+        urgent_assignments: list[tuple[datetime, Any]] = []
+        later_assignments: list[tuple[datetime, Any]] = []
+
+        for row in assignments:
+            due_dt = parse_iso_in_tz(row["due_at"], tz_name)
+            if due_dt is None:
+                continue
+            if due_dt <= urgent_cutoff:
+                urgent_assignments.append((due_dt, row))
+            else:
+                later_assignments.append((due_dt, row))
+
+        urgent_announcements = [
+            row for row in announcements if int(row["is_urgent"] or 0) == 1
+        ]
+        unread_emails = [row for row in emails if int(row["is_unread"] or 0) == 1]
+
         lines: list[str] = [
             "---",
             "generated_by: personal-ai-manager",
@@ -153,52 +235,55 @@ class ObsidianDashboardGenerator:
             "# LMS Dashboard",
             "",
             "> [!NOTE]",
-            "> This file is auto-generated from `data/state.db`. Do not edit manually; changes will be overwritten on the next sync.",
+            "> This file is auto-generated from `data/state.db`. Only current and upcoming items are shown, sorted most urgent first.",
             "",
-            "## Overdue & Upcoming Deadlines",
+            f"## 🔥 Gấp (Trong {urgent_hours}h & Khẩn cấp)",
             "",
         ]
 
-        if not assignments:
-            lines.append("_No assignments with due dates found._")
+        if not urgent_assignments and not urgent_announcements and not unread_emails:
+            lines.append("_Không có hạn chót gấp hay thông báo/email khẩn cấp nào._")
+        else:
+            if urgent_assignments:
+                lines.extend(["### ⏰ Hạn chót gấp", ""])
+                lines.extend(
+                    self._render_assignment_table(
+                        urgent_assignments, now_kst=now_kst, tz_name=tz_name, urgent=True
+                    )
+                )
+                lines.append("")
+
+            if urgent_announcements:
+                lines.extend(["### 🚨 Thông báo khẩn gần đây", ""])
+                for row in urgent_announcements:
+                    course_name = _escape_md_cell(row["course_name"] or row["course_id"])
+                    posted_display = _format_kst_datetime(row["posted_at"], tz_name)
+                    title = _escape_md_cell(row["title"])
+                    lines.append(f"- 🚨 **[{course_name}] {title}** ({posted_display})")
+                lines.append("")
+
+            if unread_emails:
+                lines.extend(["### 📧 Email chưa đọc gần đây", ""])
+                for row in unread_emails:
+                    sender = _escape_md_cell(row["sender"] or "Unknown")
+                    subject = _escape_md_cell(row["subject"] or "(No subject)")
+                    received_display = _format_kst_datetime(row["received_at"], tz_name)
+                    lines.append(f"- 📧 **{subject}** — {sender} ({received_display})")
+                lines.append("")
+
+        lines.extend(["", f"## 📅 Sắp tới (Sau {urgent_hours}h)", ""])
+        if not later_assignments:
+            lines.append("_Không có hạn chót sắp tới nào khác._")
         else:
             lines.extend(
-                [
-                    "| Course | Assignment | Due Date (KST) | Status | Link |",
-                    "| --- | --- | --- | --- | --- |",
-                ]
-            )
-            for row in assignments:
-                course_name = _escape_md_cell(row["course_name"] or row["course_id"])
-                title = _escape_md_cell(row["title"])
-                summary_html = _format_summary_for_table(row["description_summary"])
-                assignment_cell = f"**{title}**<br>{summary_html}" if summary_html else title
-                due_raw = row["due_at"]
-                due_display = _format_kst_datetime(due_raw, tz_name)
-
-                submitted = int(row["submitted"] or 0) == 1
-                if submitted:
-                    status = "✅ Submitted"
-                else:
-                    is_overdue = False
-                    try:
-                        due_dt = datetime.fromisoformat(due_raw)
-                        if due_dt.tzinfo is None:
-                            due_dt = due_dt.replace(tzinfo=ZoneInfo(tz_name))
-                        is_overdue = due_dt < now_kst
-                    except (TypeError, ValueError):
-                        pass
-                    status = "🔴 Overdue" if is_overdue else "⏳ Pending"
-
-                html_url = str(row["html_url"] or "").strip()
-                link_cell = f"[Open]({html_url})" if html_url else "-"
-                lines.append(
-                    f"| {course_name} | {assignment_cell} | {due_display} | {status} | {link_cell} |"
+                self._render_assignment_table(
+                    later_assignments, now_kst=now_kst, tz_name=tz_name, urgent=False
                 )
+            )
 
-        lines.extend(["", "## Latest Announcements", ""])
+        lines.extend(["", f"## 📢 Thông báo gần đây ({recent_days} ngày gần nhất)", ""])
         if not announcements:
-            lines.append("_No announcements found._")
+            lines.append("_Không có thông báo mới trong khoảng thời gian gần đây._")
         else:
             lines.extend(
                 [
@@ -218,6 +303,23 @@ class ObsidianDashboardGenerator:
                     else f"{urgent_prefix}{title}"
                 )
                 lines.append(f"| {course_name} | {posted_display} | {title_cell} |")
+
+        lines.extend(["", f"## 📧 Email gần đây ({recent_days} ngày gần nhất)", ""])
+        if not emails:
+            lines.append("_Không có email mới trong khoảng thời gian gần đây._")
+        else:
+            lines.extend(
+                [
+                    "| Date (KST) | Sender | Subject | Status |",
+                    "| --- | --- | --- | --- |",
+                ]
+            )
+            for row in emails:
+                received_display = _format_kst_datetime(row["received_at"], tz_name)
+                sender = _escape_md_cell(row["sender"] or "Unknown")
+                subject = _escape_md_cell(row["subject"] or "(No subject)")
+                status = "🔵 Unread" if int(row["is_unread"] or 0) == 1 else "Read"
+                lines.append(f"| {received_display} | {sender} | {subject} | {status} |")
 
         lines.extend(["", "## Downloaded Materials", ""])
         if not materials:

@@ -9,7 +9,12 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from src.collectors.gcal_sync import GCalSyncer, GoogleCredentialsMissingError
+from src.collectors.gcal_sync import (
+    GCalSyncer,
+    GoogleAuthExpiredError,
+    GoogleCredentialsMissingError,
+    load_google_credentials,
+)
 from src.config import AppSettings, GoogleSettings, LMSSettings, PathsSettings, Settings
 from src.storage.db import Database
 
@@ -40,8 +45,11 @@ class FakeCalendarService:
         self.events_store: dict[str, dict[str, dict[str, Any]]] = {"primary": {}}
         self._next_cal_id = 1
         self._next_event_id = 1
+        self.get_calls = 0
+        self.list_calls = 0
         self.insert_calls = 0
         self.update_calls = 0
+        self.delete_calls = 0
 
     def calendarList(self) -> Any:
         parent = self
@@ -76,6 +84,7 @@ class FakeCalendarService:
 
         class _Events:
             def get(self, calendarId: str, eventId: str) -> _Exec:
+                parent.get_calls += 1
                 ev = parent.events_store.get(calendarId, {}).get(eventId)
                 if ev is None:
                     err = Exception("Not Found")
@@ -94,6 +103,7 @@ class FakeCalendarService:
                 orderBy: str | None = None,
                 pageToken: str | None = None,
             ) -> _Exec:
+                parent.list_calls += 1
                 items = list(parent.events_store.get(calendarId, {}).values())
                 if privateExtendedProperty and "=" in privateExtendedProperty:
                     k, v = privateExtendedProperty.split("=", 1)
@@ -126,6 +136,15 @@ class FakeCalendarService:
                 ev = {"id": eventId, "status": "confirmed", **body}
                 parent.events_store.setdefault(calendarId, {})[eventId] = ev
                 return _Exec(ev)
+
+            def delete(self, calendarId: str, eventId: str) -> _Exec:
+                parent.delete_calls += 1
+                removed = parent.events_store.get(calendarId, {}).pop(eventId, None)
+                if removed is None:
+                    err = Exception("Not Found")
+                    err.resp = MagicMock(status=404)  # type: ignore[attr-defined]
+                    return _Exec(exc=err)
+                return _Exec({})
 
         return _Events()
 
@@ -265,3 +284,133 @@ def test_missing_google_credentials_raises_clear_error(tmp_path: Path) -> None:
         syncer = GCalSyncer(settings, db=db)
         with pytest.raises(GoogleCredentialsMissingError):
             syncer.sync(dry_run=False)
+
+
+def test_google_oauth_blocks_browser_flow_in_non_interactive_mode(tmp_path: Path) -> None:
+    creds_path = tmp_path / "config" / "google_credentials.json"
+    token_path = tmp_path / "config" / "google_token.json"
+    creds_path.parent.mkdir(parents=True, exist_ok=True)
+    creds_path.write_text('{"installed": {"client_id": "x"}}', encoding="utf-8")
+
+    with pytest.raises(GoogleAuthExpiredError) as exc_info:
+        load_google_credentials(
+            credentials_path=creds_path,
+            token_path=token_path,
+            interactive=False,
+        )
+    assert "--auth-google" in str(exc_info.value)
+
+
+def test_google_oauth_refresh_error_raises_auth_expired_and_run_sync_skips_gracefully(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    from google.auth.exceptions import RefreshError
+    from google.oauth2.credentials import Credentials
+
+    from scripts import run_sync
+
+    creds_path = tmp_path / "config" / "google_credentials.json"
+    token_path = tmp_path / "config" / "google_token.json"
+    creds_path.parent.mkdir(parents=True, exist_ok=True)
+    creds_path.write_text('{"installed": {"client_id": "x"}}', encoding="utf-8")
+    token_path.write_text('{"token": "expired"}', encoding="utf-8")
+
+    class _ExpiredCreds:
+        valid = False
+        expired = True
+        refresh_token = "revoked-refresh-token"
+
+        def refresh(self, _request: Any) -> None:
+            raise RefreshError("Token has been expired or revoked.")
+
+    monkeypatch.setattr(
+        Credentials,
+        "from_authorized_user_file",
+        classmethod(lambda cls, *a, **kw: _ExpiredCreds()),
+    )
+
+    with pytest.raises(GoogleAuthExpiredError):
+        load_google_credentials(
+            credentials_path=creds_path,
+            token_path=token_path,
+            interactive=False,
+        )
+
+    cfg_path = tmp_path / "settings.yaml"
+    cfg_path.write_text(
+        f"""
+app:
+  timezone: "Asia/Seoul"
+  log_level: "INFO"
+  log_file: '{tmp_path / "logs" / "app.log"}'
+paths:
+  obsidian_vault: '{tmp_path / "Vault"}'
+  database: '{tmp_path / "data" / "state.db"}'
+  google_credentials: '{creds_path}'
+  google_token: '{token_path}'
+lms:
+  base_url: "https://canvas.ssu.ac.kr"
+google:
+  calendar_name: "LMS Deadlines"
+""".strip(),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("src.collectors.gcal_sync._is_interactive_terminal", lambda: False)
+    exit_code = run_sync.main(["--only", "gcal", "--config", str(cfg_path)])
+    assert exit_code == 0
+    assert "Google Calendar OAuth expired" in capsys.readouterr().out
+
+
+def test_gcal_sync_uses_batch_list_without_n_plus_1_and_cleans_orphan_events(
+    tmp_path: Path,
+) -> None:
+    settings = _make_settings(tmp_path)
+    fake_service = FakeCalendarService()
+
+    with Database(settings.paths.database) as db:
+        db.initialize()
+        db.upsert_course("101", "CS101", "Algorithms", "2026-2", tmp_path / "Alg")
+        for idx in (1, 2, 3):
+            db.upsert_assignment(
+                assignment_id=f"a{idx}",
+                course_id="101",
+                title=f"HW {idx}",
+                due_at=f"2026-12-1{idx}T23:59:00+09:00",
+                submitted=0,
+                html_url=None,
+                description_raw="",
+                last_updated="2026-12-09T10:00:00+09:00",
+            )
+
+        syncer = GCalSyncer(settings, db=db, service=fake_service)
+        s1 = syncer.sync(dry_run=False)
+        assert s1.events_created == 3
+        assert s1.events_deleted == 0
+        assert fake_service.get_calls == 0
+        assert fake_service.list_calls == 1
+
+        # Add a manual (non-LMS) event in LMS Deadlines calendar -> must NEVER be deleted
+        assert s1.calendar_id is not None
+        fake_service.events_store[s1.calendar_id]["manual_ev"] = {
+            "id": "manual_ev",
+            "status": "confirmed",
+            "summary": "Personal Reminder",
+            "start": {"dateTime": "2026-12-20T10:00:00+09:00"},
+            "end": {"dateTime": "2026-12-20T11:00:00+09:00"},
+        }
+
+        # Re-sync: zero N+1 get() calls and only 1 batch list() call
+        s2 = syncer.sync(dry_run=False)
+        assert s2.events_skipped == 3
+        assert s2.events_deleted == 0
+        assert fake_service.get_calls == 0
+        assert fake_service.list_calls == 2
+
+        # Delete a2 from DB (e.g., non-online assignment removed) -> orphan GCal event deleted
+        db.delete_assignment("a2")
+        s3 = syncer.sync(dry_run=False)
+        assert s3.events_deleted == 1
+        assert fake_service.delete_calls == 1
+        remaining_ids = set(fake_service.events_store[s1.calendar_id].keys())
+        assert "manual_ev" in remaining_ids
+        assert len(remaining_ids) == 3  # a1, a3, manual_ev

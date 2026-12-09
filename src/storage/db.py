@@ -3,14 +3,92 @@
 from __future__ import annotations
 
 import sqlite3
-from datetime import datetime, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 
 def _utc_now_iso() -> str:
     """Return current UTC timestamp in ISO-8601 format."""
     return datetime.now(timezone.utc).isoformat()
+
+
+def parse_iso_in_tz(iso_str: str | None, tz_name: str = "Asia/Seoul") -> datetime | None:
+    """Parse an ISO-8601 timestamp string and convert it to the target timezone."""
+    if not iso_str:
+        return None
+    raw = str(iso_str).strip()
+    if not raw:
+        return None
+    try:
+        normalized = f"{raw[:-1]}+00:00" if raw.endswith("Z") else raw
+        dt = datetime.fromisoformat(normalized)
+    except ValueError:
+        return None
+    tz = ZoneInfo(tz_name)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=tz)
+    return dt.astimezone(tz)
+
+
+def format_remaining_time(due_dt: datetime, now_dt: datetime) -> str:
+    """Format remaining duration until due_dt in concise Vietnamese (e.g. 'còn 5h', 'còn 1d 3h')."""
+    delta_seconds = int((due_dt - now_dt).total_seconds())
+    if delta_seconds <= 0:
+        return "còn 0m"
+    total_minutes = delta_seconds // 60
+    if total_minutes < 60:
+        return f"còn {max(1, total_minutes)}m"
+    total_hours = total_minutes // 60
+    if total_hours < 24:
+        rem_mins = total_minutes % 60
+        return f"còn {total_hours}h" if rem_mins == 0 else f"còn {total_hours}h {rem_mins}m"
+    days = total_hours // 24
+    rem_hours = total_hours % 24
+    return f"còn {days}d" if rem_hours == 0 else f"còn {days}d {rem_hours}h"
+
+
+def filter_active_calendar_events(
+    events: list[dict[str, Any]],
+    now_kst: datetime,
+    tz_name: str = "Asia/Seoul",
+) -> list[dict[str, Any]]:
+    """Return only ongoing (end >= now_kst) or upcoming (start >= now_kst) events, sorted by start ASC."""
+    tz = ZoneInfo(tz_name)
+    now_local = now_kst.astimezone(tz)
+    today_date = now_local.date()
+    kept: list[tuple[datetime, dict[str, Any]]] = []
+
+    for ev in events:
+        if ev.get("all_day"):
+            start_raw = str(ev.get("start") or "").strip()[:10]
+            end_raw = str(ev.get("end") or "").strip()[:10]
+            try:
+                start_d = date.fromisoformat(start_raw) if start_raw else today_date
+            except ValueError:
+                start_d = today_date
+            try:
+                end_d = date.fromisoformat(end_raw) if end_raw else (start_d + timedelta(days=1))
+            except ValueError:
+                end_d = start_d + timedelta(days=1)
+            if end_d > today_date or start_d >= today_date:
+                sort_dt = datetime.combine(start_d, time.min, tzinfo=tz)
+                kept.append((sort_dt, ev))
+            continue
+
+        start_dt = parse_iso_in_tz(ev.get("start"), tz_name)
+        end_dt = parse_iso_in_tz(ev.get("end"), tz_name)
+        if start_dt is None and end_dt is None:
+            continue
+        effective_end = end_dt or start_dt
+        effective_start = start_dt or end_dt
+        assert effective_end is not None and effective_start is not None
+        if effective_end >= now_local or effective_start >= now_local:
+            kept.append((effective_start, ev))
+
+    kept.sort(key=lambda pair: pair[0])
+    return [ev for _, ev in kept]
 
 
 SCHEMA_V1_SQL = """
@@ -528,6 +606,15 @@ class Database:
             "SELECT * FROM courses WHERE is_active = 1 ORDER BY name"
         ).fetchall()
 
+    def delete_assignment(self, assignment_id: str) -> bool:
+        """Delete an assignment row by ID. Returns True if a row was removed."""
+        with self.conn:
+            cur = self.conn.execute(
+                "DELETE FROM assignments WHERE id = ?",
+                (str(assignment_id),),
+            )
+            return cur.rowcount > 0
+
     def get_assignment(self, assignment_id: str) -> sqlite3.Row | None:
         """Fetch a single assignment row by ID."""
         return self.conn.execute(
@@ -616,30 +703,101 @@ class Database:
             """
         ).fetchall()
 
+    def get_upcoming_deadlines(
+        self,
+        *,
+        now: datetime | None = None,
+        tz_name: str = "Asia/Seoul",
+        days_ahead: int | None = None,
+        show_overdue: bool = False,
+        active_courses_only: bool = True,
+    ) -> list[sqlite3.Row]:
+        """Fetch unsubmitted assignments strictly >= now (unless show_overdue=True), sorted due_at ASC."""
+        tz = ZoneInfo(tz_name)
+        now_kst = now.astimezone(tz) if now is not None else datetime.now(tz)
+        max_dt = (
+            now_kst + timedelta(days=int(days_ahead))
+            if days_ahead is not None
+            else None
+        )
+        where_active = "AND COALESCE(c.is_active, 1) = 1" if active_courses_only else ""
+        rows = self.conn.execute(
+            f"""
+            SELECT a.*, c.name AS course_name, c.code AS course_code,
+                   c.local_folder_path AS course_folder_path
+            FROM assignments a
+            LEFT JOIN courses c ON c.id = a.course_id
+            WHERE COALESCE(a.submitted, 0) = 0
+              AND a.due_at IS NOT NULL AND TRIM(a.due_at) != ''
+            {where_active}
+            ORDER BY a.due_at ASC
+            """
+        ).fetchall()
+
+        matched: list[tuple[datetime, sqlite3.Row]] = []
+        for row in rows:
+            due_dt = parse_iso_in_tz(row["due_at"], tz_name)
+            if due_dt is None:
+                continue
+            if not show_overdue and due_dt < now_kst:
+                continue
+            if max_dt is not None and due_dt > max_dt:
+                continue
+            matched.append((due_dt, row))
+
+        matched.sort(key=lambda pair: pair[0])
+        return [row for _, row in matched]
+
     def get_latest_announcements(
         self,
         limit: int = 20,
         active_courses_only: bool = True,
         urgent_only: bool = False,
+        *,
+        max_age_days: int | None = None,
+        now: datetime | None = None,
+        tz_name: str = "Asia/Seoul",
     ) -> list[sqlite3.Row]:
-        """Fetch newest announcements joined with course name."""
+        """Fetch newest announcements joined with course name, optionally bounded by max_age_days."""
         conditions: list[str] = []
         if active_courses_only:
             conditions.append("COALESCE(c.is_active, 1) = 1")
         if urgent_only:
             conditions.append("COALESCE(ann.is_urgent, 0) = 1")
         where_clause = f"WHERE {' AND '.join(conditions)}" if conditions else ""
-        return self.conn.execute(
+        if max_age_days is None:
+            return self.conn.execute(
+                f"""
+                SELECT ann.*, c.name AS course_name
+                FROM announcements ann
+                LEFT JOIN courses c ON c.id = ann.course_id
+                {where_clause}
+                ORDER BY ann.posted_at DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+
+        tz = ZoneInfo(tz_name)
+        now_kst = now.astimezone(tz) if now is not None else datetime.now(tz)
+        cutoff = now_kst - timedelta(days=int(max_age_days))
+        rows = self.conn.execute(
             f"""
             SELECT ann.*, c.name AS course_name
             FROM announcements ann
             LEFT JOIN courses c ON c.id = ann.course_id
             {where_clause}
             ORDER BY ann.posted_at DESC
-            LIMIT ?
-            """,
-            (limit,),
+            """
         ).fetchall()
+        filtered: list[tuple[datetime, sqlite3.Row]] = []
+        for row in rows:
+            posted_dt = parse_iso_in_tz(row["posted_at"], tz_name)
+            if posted_dt is None or posted_dt < cutoff:
+                continue
+            filtered.append((posted_dt, row))
+        filtered.sort(key=lambda pair: pair[0], reverse=True)
+        return [row for _, row in filtered[:limit]]
 
     def get_downloaded_materials(
         self,
@@ -727,18 +885,42 @@ class Database:
         self,
         limit: int = 50,
         unread_only: bool = False,
+        *,
+        max_age_days: int | None = None,
+        now: datetime | None = None,
+        tz_name: str = "Asia/Seoul",
     ) -> list[sqlite3.Row]:
-        """Fetch recent emails ordered by received_at descending."""
+        """Fetch recent emails ordered by received_at descending, optionally bounded by max_age_days."""
         where_clause = "WHERE is_unread = 1" if unread_only else ""
-        return self.conn.execute(
+        if max_age_days is None:
+            return self.conn.execute(
+                f"""
+                SELECT * FROM emails
+                {where_clause}
+                ORDER BY received_at DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+
+        tz = ZoneInfo(tz_name)
+        now_kst = now.astimezone(tz) if now is not None else datetime.now(tz)
+        cutoff = now_kst - timedelta(days=int(max_age_days))
+        rows = self.conn.execute(
             f"""
             SELECT * FROM emails
             {where_clause}
             ORDER BY received_at DESC
-            LIMIT ?
-            """,
-            (limit,),
+            """
         ).fetchall()
+        filtered: list[tuple[datetime, sqlite3.Row]] = []
+        for row in rows:
+            received_dt = parse_iso_in_tz(row["received_at"], tz_name)
+            if received_dt is None or received_dt < cutoff:
+                continue
+            filtered.append((received_dt, row))
+        filtered.sort(key=lambda pair: pair[0], reverse=True)
+        return [row for _, row in filtered[:limit]]
 
     def update_material_extracted_hash(
         self,
@@ -820,17 +1002,24 @@ class Database:
         self,
         limit: int = 30,
         active_courses_only: bool = True,
+        unsubmitted_only: bool = True,
     ) -> list[sqlite3.Row]:
         """Fetch assignments whose description_summary has not been generated yet."""
-        where_active = "AND COALESCE(c.is_active, 1) = 1" if active_courses_only else ""
+        conditions = ["(a.description_summary IS NULL OR TRIM(a.description_summary) = '')"]
+        if active_courses_only:
+            conditions.append("COALESCE(c.is_active, 1) = 1")
+        if unsubmitted_only:
+            conditions.append("COALESCE(a.submitted, 0) = 0")
+        where_clause = " AND ".join(conditions)
         return self.conn.execute(
             f"""
             SELECT a.*, c.name AS course_name
             FROM assignments a
             LEFT JOIN courses c ON c.id = a.course_id
-            WHERE (a.description_summary IS NULL OR TRIM(a.description_summary) = '')
-            {where_active}
-            ORDER BY CASE WHEN a.due_at IS NULL THEN 1 ELSE 0 END, a.due_at ASC
+            WHERE {where_clause}
+            ORDER BY COALESCE(a.submitted, 0) ASC,
+                     CASE WHEN a.due_at IS NULL THEN 1 ELSE 0 END,
+                     a.due_at ASC
             LIMIT ?
             """,
             (limit,),
@@ -900,10 +1089,14 @@ class Database:
     def get_unnotified_urgent_announcements(
         self,
         active_courses_only: bool = True,
+        *,
+        max_age_days: int | None = None,
+        now: datetime | None = None,
+        tz_name: str = "Asia/Seoul",
     ) -> list[sqlite3.Row]:
         """Fetch urgent announcements that have not yet been pushed to Telegram."""
         where_active = "AND COALESCE(c.is_active, 1) = 1" if active_courses_only else ""
-        return self.conn.execute(
+        rows = self.conn.execute(
             f"""
             SELECT ann.*, c.name AS course_name
             FROM announcements ann
@@ -914,6 +1107,20 @@ class Database:
             ORDER BY ann.posted_at DESC
             """
         ).fetchall()
+        if max_age_days is None:
+            return rows
+
+        tz = ZoneInfo(tz_name)
+        now_kst = now.astimezone(tz) if now is not None else datetime.now(tz)
+        cutoff = now_kst - timedelta(days=int(max_age_days))
+        filtered: list[tuple[datetime, sqlite3.Row]] = []
+        for row in rows:
+            posted_dt = parse_iso_in_tz(row["posted_at"], tz_name)
+            if posted_dt is None or posted_dt < cutoff:
+                continue
+            filtered.append((posted_dt, row))
+        filtered.sort(key=lambda pair: pair[0], reverse=True)
+        return [row for _, row in filtered]
 
     def mark_announcement_notified(
         self,
@@ -931,10 +1138,14 @@ class Database:
     def get_unnotified_pending_assignments(
         self,
         active_courses_only: bool = True,
+        *,
+        now: datetime | None = None,
+        tz_name: str = "Asia/Seoul",
+        show_overdue: bool = False,
     ) -> list[sqlite3.Row]:
         """Fetch unsubmitted assignments with due dates that have not been alerted yet."""
         where_active = "AND COALESCE(c.is_active, 1) = 1" if active_courses_only else ""
-        return self.conn.execute(
+        rows = self.conn.execute(
             f"""
             SELECT a.*, c.name AS course_name
             FROM assignments a
@@ -947,6 +1158,21 @@ class Database:
             ORDER BY a.due_at ASC
             """
         ).fetchall()
+        if now is None:
+            return rows
+
+        tz = ZoneInfo(tz_name)
+        now_kst = now.astimezone(tz)
+        matched: list[tuple[datetime, sqlite3.Row]] = []
+        for row in rows:
+            due_dt = parse_iso_in_tz(row["due_at"], tz_name)
+            if due_dt is None:
+                continue
+            if not show_overdue and due_dt < now_kst:
+                continue
+            matched.append((due_dt, row))
+        matched.sort(key=lambda pair: pair[0])
+        return [row for _, row in matched]
 
     def mark_assignment_notified(
         self,
@@ -961,18 +1187,46 @@ class Database:
                 (ts, str(assignment_id)),
             )
 
-    def get_unnotified_unread_emails(self, limit: int = 20) -> list[sqlite3.Row]:
+    def get_unnotified_unread_emails(
+        self,
+        limit: int = 20,
+        *,
+        max_age_days: int | None = None,
+        now: datetime | None = None,
+        tz_name: str = "Asia/Seoul",
+    ) -> list[sqlite3.Row]:
         """Fetch unread emails that have not yet been alerted on Telegram."""
-        return self.conn.execute(
+        if max_age_days is None:
+            return self.conn.execute(
+                """
+                SELECT * FROM emails
+                WHERE COALESCE(is_unread, 0) = 1
+                  AND notified_at IS NULL
+                ORDER BY received_at DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+
+        tz = ZoneInfo(tz_name)
+        now_kst = now.astimezone(tz) if now is not None else datetime.now(tz)
+        cutoff = now_kst - timedelta(days=int(max_age_days))
+        rows = self.conn.execute(
             """
             SELECT * FROM emails
             WHERE COALESCE(is_unread, 0) = 1
               AND notified_at IS NULL
             ORDER BY received_at DESC
-            LIMIT ?
-            """,
-            (limit,),
+            """
         ).fetchall()
+        filtered: list[tuple[datetime, sqlite3.Row]] = []
+        for row in rows:
+            received_dt = parse_iso_in_tz(row["received_at"], tz_name)
+            if received_dt is None or received_dt < cutoff:
+                continue
+            filtered.append((received_dt, row))
+        filtered.sort(key=lambda pair: pair[0], reverse=True)
+        return [row for _, row in filtered[:limit]]
 
     def mark_email_notified(
         self,

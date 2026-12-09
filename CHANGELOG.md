@@ -2,6 +2,27 @@
 
 All notable changes to **Personal AI Manager** are documented in this file.
 
+## [1.1.0] - 2026-12-10
+
+### Added
+- **Telegram Voice & Audio Q&A:** Support for Telegram `voice` and `audio` attachments with duration/size guardrails, extended 60s download timeout + retry, and `available_materials` grounding context.
+- **Urgency-First Present/Future View:** Configurable `lms.show_overdue`, `lms.urgent_within_hours`, and `lms.recent_items_days` across Obsidian Dashboard, Planner, MCP Server, Notifier, and Telegram Bot; excludes non-online Canvas placeholders (`none`/`not_graded`/`on_paper`).
+- **Shared Gemini Retry Helper (`src/processors/gemini_client.py`):** Exponential backoff for both HTTP `429` and transient `500`/`502`/`503`/`504`/network timeouts across Summarizer, Planner, and Telegram Bot.
+- **Cross-Process Atomic PID Locks (`src/locks.py`):** Atomic `O_CREAT | O_EXCL` locking with Windows PID-reuse protection (`create_time` check) for both `data/bot.lock` and `data/sync.lock`.
+- **Expanded Zero-Dependency Document Parser:** Added stdlib extractors for `.xlsx`, `.hwpx`, `.csv`, `.ipynb`, `.txt`, `.md`, and `.py` alongside `.pdf`, `.docx`, and `.pptx`.
+- **Telegram UX & Operational Alerts:** Markdown-to-Telegram-HTML conversion with plain-text fallback, automatic burst digest grouping (`>= 4` items), per-stage error isolation in `run_sync.py` & `/sync`, and cooldown-throttled Telegram alerts for expired Canvas/Google tokens (`--auth-google`).
+- **CI Lint Gate:** Added `ruff check src scripts tests` to `.github/workflows/ci.yml` and `.gitattributes` for line-ending consistency.
+
+### Changed
+- **Google Calendar Batch Sync:** Replaced N+1 per-assignment `events().get()` calls with a single paginated `events().list()` pass and automatic cleanup of orphan LMS-managed events.
+- **Mid-Day Planner Free Blocks:** Clamped `compute_free_blocks()` with `not_before` so elapsed morning hours are never suggested when generating a Morning Brief mid-day.
+- **Windows Task Scheduler Schedule:** Shifted `AIManager_Sync` to `07:15–21:15` (15 minutes before `07:30` Morning Brief and `21:30` Evening Review) and increased `AIManager_TelegramBot` restart resilience (`RestartCount 999`, `bootstrap_retries=-1`).
+- **Strictly Read-Only MCP & Keyword Material Search:** Natural-language keyword scoring in `search_and_read_material`, injected `now_fn` consistency, and no implicit DB creation when database is absent.
+- **Summarizer Quota Optimization:** Shared `max_summarize_per_run` budget across announcements and unsubmitted assignments, plus accurate `PARTIAL_SUCCESS` status reporting in `sync_runs`.
+
+### Security
+- Ignored `data/*.db.*`, `data/*.bak`, and `data/sync.lock` in `.gitignore`, silenced `httpx`/`httpcore` token URL logging, and prevented background `pythonw.exe` runs from hanging on interactive Google OAuth browser prompts.
+
 ## [1.0.0] - 2026-12-09
 
 ### Added

@@ -31,12 +31,12 @@ $BotSettings = New-ScheduledTaskSettingsSet `
     -StartWhenAvailable `
     -MultipleInstances IgnoreNew `
     -ExecutionTimeLimit (New-TimeSpan -Seconds 0) `
-    -RestartCount 3 `
-    -RestartInterval (New-TimeSpan -Minutes 5)
+    -RestartCount 999 `
+    -RestartInterval (New-TimeSpan -Minutes 2)
 
-# 1. AIManager_Sync: Every 2 hours between 08:00 and 22:00 daily
+# 1. AIManager_Sync: Every 2 hours from 07:15 to 21:15 (15m before 07:30 Morning Brief & 21:30 Evening Review)
 $SyncTriggers = @(
-    "08:00", "10:00", "12:00", "14:00", "16:00", "18:00", "20:00", "22:00"
+    "07:15", "09:15", "11:15", "13:15", "15:15", "17:15", "19:15", "21:15"
 ) | ForEach-Object {
     New-ScheduledTaskTrigger -Daily -At $_
 }

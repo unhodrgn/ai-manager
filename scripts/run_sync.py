@@ -18,16 +18,18 @@ from src.bot.notifier import (
     TelegramNotifier,
 )
 from src.collectors.gcal_sync import (
-    GCalSyncSummary,
     GCalSyncer,
+    GCalSyncSummary,
+    GoogleAuthExpiredError,
     GoogleCredentialsMissingError,
 )
-from src.collectors.gmail_sync import GmailSyncSummary, GmailSyncer
+from src.collectors.gmail_sync import GmailSyncer, GmailSyncSummary
 from src.collectors.lms_auth import AuthExpiredError, LMSAuthManager
 from src.collectors.lms_sync import LMSSyncer, SyncSummary
 from src.config import load_settings
+from src.locks import SyncAlreadyRunningError, SyncPidLock
 from src.logger import setup_logging
-from src.processors.doc_parser import DocParseSummary, DocParser
+from src.processors.doc_parser import DocParser, DocParseSummary
 from src.processors.summarizer import (
     GeminiAPIKeyMissingError,
     GeminiSummarizer,
@@ -64,7 +66,8 @@ def _print_gcal_summary(summary: GCalSyncSummary) -> None:
     mode_label = "DRY-RUN" if summary.dry_run else "SYNC"
     _safe_print(
         f"[{mode_label}] GCal status={summary.status} | "
-        f"created={summary.events_created} | updated={summary.events_updated} | skipped={summary.events_skipped}"
+        f"created={summary.events_created} | updated={summary.events_updated} | "
+        f"skipped={summary.events_skipped} | deleted={summary.events_deleted}"
     )
 
 
@@ -152,6 +155,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Preview actions without modifying DB, Google Calendar, or vault files.",
     )
     parser.add_argument(
+        "--auth-google",
+        action="store_true",
+        help="Allow interactive browser OAuth2 login for Google Calendar/Gmail if token is missing or expired.",
+    )
+    parser.add_argument(
         "--config",
         type=Path,
         default=None,
@@ -202,58 +210,154 @@ def main(argv: list[str] | None = None) -> int:
                 _safe_print(f"WARNING: {exc}")
                 return 1
 
-        if args.only in ("lms", "all"):
-            auth_manager = LMSAuthManager(settings)
-            syncer = LMSSyncer(settings=settings, db=db, auth_manager=auth_manager)
-            summary = syncer.sync(dry_run=args.dry_run)
-            _print_lms_summary(summary)
-
-        if args.only in ("gcal", "all"):
+        sync_lock: SyncPidLock | None = None
+        if not args.dry_run:
+            sync_lock = SyncPidLock(settings.paths.sync_lock_file)
             try:
-                gcal_summary = GCalSyncer(settings=settings, db=db).sync(dry_run=args.dry_run)
-                _print_gcal_summary(gcal_summary)
-            except GoogleCredentialsMissingError as exc:
-                logger.warning("Skipping Google Calendar sync: %s", exc)
-                _safe_print(f"WARNING: Skipping Google Calendar sync — {exc}")
+                sync_lock.acquire()
+            except SyncAlreadyRunningError as exc:
+                logger.warning("%s", exc)
+                _safe_print(f"WARNING: {exc}")
+                return 0
 
-        if args.only in ("gmail", "all"):
-            try:
-                gmail_summary = GmailSyncer(settings=settings, db=db).sync(dry_run=args.dry_run)
-                _print_gmail_summary(gmail_summary)
-            except GoogleCredentialsMissingError as exc:
-                logger.warning("Skipping Gmail sync: %s", exc)
-                _safe_print(f"WARNING: Skipping Gmail sync — {exc}")
+        auth_expired_msg: str | None = None
+        google_auth_expired_msg: str | None = None
+        stage_errors: list[tuple[str, str]] = []
 
-        if args.only in ("parse", "all"):
-            parse_summary = DocParser(settings=settings, db=db).parse_all(dry_run=args.dry_run)
-            _print_parse_summary(parse_summary)
+        try:
+            if args.only in ("lms", "all"):
+                try:
+                    auth_manager = LMSAuthManager(settings)
+                    syncer = LMSSyncer(settings=settings, db=db, auth_manager=auth_manager)
+                    summary = syncer.sync(dry_run=args.dry_run)
+                    _print_lms_summary(summary)
+                except AuthExpiredError as exc:
+                    auth_expired_msg = str(exc)
+                    logger.error("LMS sync aborted due to expired/missing auth: %s", exc)
+                    _safe_print(f"ERROR: {exc}")
+                except Exception as exc:
+                    stage_errors.append(("lms", str(exc)))
+                    logger.exception("LMS sync stage failed: %s", exc)
+                    _safe_print(f"ERROR: [lms] failed: {exc}")
 
-        if args.only in ("summarize", "all"):
-            try:
-                sum_summary = GeminiSummarizer(settings=settings, db=db).summarize_all(
-                    dry_run=args.dry_run
-                )
-                _print_summarizer_summary(sum_summary)
-            except GeminiAPIKeyMissingError as exc:
-                logger.warning("Skipping AI summarization: %s", exc)
-                _safe_print(f"WARNING: Skipping AI summarization — {exc}")
+            google_interactive = True if args.auth_google else None
 
-        if args.only in ("obsidian", "all"):
-            obs_summary = ObsidianDashboardGenerator(settings=settings, db=db).generate(
-                dry_run=args.dry_run
-            )
-            _print_obsidian_summary(obs_summary)
+            if args.only in ("gcal", "all"):
+                try:
+                    gcal_summary = GCalSyncer(
+                        settings=settings, db=db, interactive_auth=google_interactive
+                    ).sync(dry_run=args.dry_run)
+                    _print_gcal_summary(gcal_summary)
+                except GoogleCredentialsMissingError as exc:
+                    logger.warning("Skipping Google Calendar sync: %s", exc)
+                    _safe_print(f"WARNING: Skipping Google Calendar sync — {exc}")
+                except GoogleAuthExpiredError as exc:
+                    google_auth_expired_msg = str(exc)
+                    logger.error("Skipping Google Calendar sync (OAuth expired): %s", exc)
+                    _safe_print(f"WARNING: Google Calendar OAuth expired — {exc}")
+                except Exception as exc:
+                    stage_errors.append(("gcal", str(exc)))
+                    logger.exception("Google Calendar sync stage failed: %s", exc)
+                    _safe_print(f"ERROR: [gcal] failed: {exc}")
 
-        if args.notify or args.only == "notify":
-            try:
-                notify_summary = TelegramNotifier(settings=settings, db=db).notify_pending(
-                    dry_run=args.dry_run
-                )
-                _print_notify_summary(notify_summary)
-            except TelegramConfigMissingError as exc:
-                logger.warning("Skipping Telegram notifications: %s", exc)
-                _safe_print(f"WARNING: Skipping Telegram notifications — {exc}")
+            if args.only in ("gmail", "all"):
+                try:
+                    gmail_summary = GmailSyncer(
+                        settings=settings, db=db, interactive_auth=google_interactive
+                    ).sync(dry_run=args.dry_run)
+                    _print_gmail_summary(gmail_summary)
+                except GoogleCredentialsMissingError as exc:
+                    logger.warning("Skipping Gmail sync: %s", exc)
+                    _safe_print(f"WARNING: Skipping Gmail sync — {exc}")
+                except GoogleAuthExpiredError as exc:
+                    google_auth_expired_msg = google_auth_expired_msg or str(exc)
+                    logger.error("Skipping Gmail sync (OAuth expired): %s", exc)
+                    _safe_print(f"WARNING: Gmail OAuth expired — {exc}")
+                except Exception as exc:
+                    stage_errors.append(("gmail", str(exc)))
+                    logger.exception("Gmail sync stage failed: %s", exc)
+                    _safe_print(f"ERROR: [gmail] failed: {exc}")
 
+            if args.only in ("parse", "all"):
+                try:
+                    parse_summary = DocParser(settings=settings, db=db).parse_all(
+                        dry_run=args.dry_run
+                    )
+                    _print_parse_summary(parse_summary)
+                except Exception as exc:
+                    stage_errors.append(("parse", str(exc)))
+                    logger.exception("Document parse stage failed: %s", exc)
+                    _safe_print(f"ERROR: [parse] failed: {exc}")
+
+            if args.only in ("summarize", "all"):
+                try:
+                    sum_summary = GeminiSummarizer(settings=settings, db=db).summarize_all(
+                        dry_run=args.dry_run
+                    )
+                    _print_summarizer_summary(sum_summary)
+                except GeminiAPIKeyMissingError as exc:
+                    logger.warning("Skipping AI summarization: %s", exc)
+                    _safe_print(f"WARNING: Skipping AI summarization — {exc}")
+                except Exception as exc:
+                    stage_errors.append(("summarize", str(exc)))
+                    logger.exception("AI summarize stage failed: %s", exc)
+                    _safe_print(f"ERROR: [summarize] failed: {exc}")
+
+            if args.only in ("obsidian", "all"):
+                try:
+                    obs_summary = ObsidianDashboardGenerator(settings=settings, db=db).generate(
+                        dry_run=args.dry_run
+                    )
+                    _print_obsidian_summary(obs_summary)
+                except Exception as exc:
+                    stage_errors.append(("obsidian", str(exc)))
+                    logger.exception("Obsidian dashboard stage failed: %s", exc)
+                    _safe_print(f"ERROR: [obsidian] failed: {exc}")
+
+            if args.notify or args.only == "notify":
+                notifier = TelegramNotifier(settings=settings, db=db)
+                try:
+                    notify_summary = notifier.notify_pending(dry_run=args.dry_run)
+                    _print_notify_summary(notify_summary)
+                except TelegramConfigMissingError as exc:
+                    logger.warning("Skipping Telegram notifications: %s", exc)
+                    _safe_print(f"WARNING: Skipping Telegram notifications — {exc}")
+                except Exception as exc:
+                    stage_errors.append(("notify", str(exc)))
+                    logger.exception("Telegram notify stage failed: %s", exc)
+                    _safe_print(f"ERROR: [notify] failed: {exc}")
+
+                if auth_expired_msg:
+                    notifier.notify_system_alert(
+                        "lms_auth_expired",
+                        (
+                            "⚠️ CẢNH BÁO HỆ THỐNG — Canvas LMS Token hết hạn (AUTH_EXPIRED)\n"
+                            "Hệ thống không thể đồng bộ bài tập/thông báo LMS mới.\n"
+                            "Hãy tạo lại Personal Access Token trên Canvas và cập nhật LMS_ACCESS_TOKEN trong config/.env."
+                        ),
+                        cooldown_hours=12,
+                        dry_run=args.dry_run,
+                    )
+                if google_auth_expired_msg:
+                    notifier.notify_system_alert(
+                        "google_auth_expired",
+                        (
+                            "⚠️ CẢNH BÁO HỆ THỐNG — Google OAuth Token hết hạn\n"
+                            "Không thể đồng bộ Google Calendar / Gmail ở chế độ nền.\n"
+                            "Hãy chạy lệnh sau trên PowerShell để đăng nhập lại:\n"
+                            ".\\.venv\\Scripts\\python.exe scripts\\run_sync.py --only gcal --auth-google"
+                        ),
+                        cooldown_hours=24,
+                        dry_run=args.dry_run,
+                    )
+        finally:
+            if sync_lock is not None:
+                sync_lock.release()
+
+        if auth_expired_msg:
+            return 2
+        if stage_errors:
+            return 1
         return 0
 
     except AuthExpiredError as exc:

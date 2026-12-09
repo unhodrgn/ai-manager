@@ -9,9 +9,11 @@
 - **Obsidian PARA Isolation:** The Obsidian vault uses a PARA folder layout (`00-Inbox`, `02-Areas`, etc.). The system **only** writes to `LMS_Dashboard.md` (via atomic `os.replace`) and downloads course materials into `02-Areas/<CourseName>/materials/`. User-written notes are never modified.
 - **SQLite Single Source of Truth (SSOT) & Idempotency:** `data/state.db` tracks all sync, parse, summary, calendar, and notification state. Re-running pipelines never duplicates DB rows, re-downloads unchanged files, creates duplicate Google Calendar events, re-summarizes unchanged text, or sends duplicate Telegram alerts.
 - **Secret Isolation:** All secrets live in gitignored files (`config/.env`, `config/google_credentials.json`, `config/google_token.json`) and never in source code or tracked templates.
-- **Resilient LMS Auth & Rate-Limit Handling:**
+- **Resilient LMS Auth, Google OAuth & Rate-Limit Handling:**
   - Upfront `/api/v1/users/self` check fails fast with `AUTH_EXPIRED` on invalid tokens (`401`/`403`), while per-course restricted `/files` tabs (`401`/`403` permission denied) log a `WARNING` and fall back to `/modules` and announcement attachments.
-  - Gemini summarization persists each item immediately, paces requests (`4.5s` delay), and retries `429` with exponential backoff (`15s -> 30s -> 60s`), stopping cleanly without losing progress.
+  - Background Google OAuth runs (`pythonw.exe` / non-TTY) never hang on browser login; expired/revoked tokens raise `GoogleAuthExpiredError` and emit a cooldown-throttled Telegram system alert.
+  - Gemini calls share a common retry helper (`src/processors/gemini_client.py`) covering `429` (`15s -> 30s -> 60s`) and transient `500`/`502`/`503`/`504`/timeout errors (`5s -> 10s -> 20s`); summarization persists each item immediately and enforces a shared per-run budget.
+  - Cross-process atomic PID locks (`src/locks.py`) prevent overlapping `run_sync.py` / `/sync` runs (`data/sync.lock`) and duplicate Telegram bot polling (`data/bot.lock`), with `create_time` checks protecting against Windows PID reuse after reboot.
 
 ---
 
@@ -19,7 +21,8 @@
 
 ```text
 ai-manager/
-├── .github/workflows/ci.yml       # Windows CI (pytest + PowerShell syntax check)
+├── .github/workflows/ci.yml       # Windows CI (ruff + pytest + PowerShell syntax check)
+├── .gitattributes                 # Normalized cross-platform line endings
 ├── ARCHITECTURE.md
 ├── CHANGELOG.md
 ├── LICENSE
@@ -38,34 +41,36 @@ ai-manager/
 ├── src/
 │   ├── __init__.py
 │   ├── config.py                  # Settings loader, dotenv integration, Path resolution
+│   ├── locks.py                   # Atomic PID locks (bot.lock, sync.lock) with PID-reuse guard
 │   ├── logger.py                  # Rotating file logger safe for pythonw.exe
 │   ├── collectors/
 │   │   ├── __init__.py
 │   │   ├── lms_auth.py            # Canvas Bearer token auth & /users/self check
 │   │   ├── lms_sync.py            # Canvas courses, assignments, announcements, files
-│   │   ├── gcal_sync.py           # Secondary "LMS Deadlines" calendar & date queries
+│   │   ├── gcal_sync.py           # Batch "LMS Deadlines" calendar sync, orphan cleanup & date queries
 │   │   └── gmail_sync.py          # Read-only Gmail academic email collector
 │   ├── processors/
 │   │   ├── __init__.py
-│   │   ├── doc_parser.py          # PDF/DOCX/PPTX text extractor + SHA-256 cache
-│   │   └── summarizer.py          # Gemini Vietnamese summarizer + 429 backoff
+│   │   ├── doc_parser.py          # PDF/DOCX/PPTX/XLSX/HWPX/CSV/IPYNB/Text extractor + SHA-256 cache
+│   │   ├── gemini_client.py       # Shared Gemini client + 429/5xx exponential backoff helper
+│   │   └── summarizer.py          # Gemini Vietnamese summarizer + shared run budget
 │   ├── storage/
 │   │   ├── __init__.py
 │   │   ├── db.py                  # SQLite SSOT schema, migrations v1-v3, upserts
 │   │   └── obsidian.py            # Atomic LMS_Dashboard.md generator
 │   ├── agent/
 │   │   ├── __init__.py
-│   │   ├── mcp_server.py          # Local read-only MCP stdio server (7 tools)
-│   │   ├── planner.py             # KST free-block calculator & Morning/Evening briefs
+│   │   ├── mcp_server.py          # Local read-only MCP stdio server (7 tools + keyword search)
+│   │   ├── planner.py             # KST free-block calculator (mid-day clamped) & Morning/Evening briefs
 │   │   └── prompts/
 │   │       ├── summarizer.md      # Vietnamese announcement/assignment summarizer prompt
 │   │       ├── morning_brief.md   # Grounded Morning Brief prompt
 │   │       ├── evening_review.md  # Grounded Evening Review prompt
-│   │       └── telegram_qa.md     # Grounded Telegram Q&A prompt
+│   │       └── telegram_qa.md     # Grounded Telegram text & voice Q&A prompt
 │   └── bot/
 │       ├── __init__.py
-│       ├── notifier.py            # Standalone proactive Telegram push alerts
-│       └── telegram_bot.py        # Whitelisted interactive bot + PID lock
+│       ├── notifier.py            # Proactive HTML Telegram push alerts, digests & system alerts
+│       └── telegram_bot.py        # Whitelisted interactive bot (text + voice/audio)
 ├── scripts/
 │   ├── run_sync.py                # CLI for lms, gcal, gmail, parse, summarize, obsidian, notify, brief
 │   ├── run_bot.py                 # Entrypoint for Telegram bot with data/bot.lock

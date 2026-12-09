@@ -2,9 +2,15 @@
 
 from __future__ import annotations
 
+import csv
 import hashlib
+import io
+import json
 import logging
 import os
+import posixpath
+import xml.etree.ElementTree as ET
+import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -13,7 +19,22 @@ from src.storage.db import Database
 
 logger = logging.getLogger(__name__)
 
-SUPPORTED_PARSE_EXTENSIONS: frozenset[str] = frozenset({".pdf", ".docx", ".pptx"})
+_PLAIN_TEXT_EXTENSIONS: frozenset[str] = frozenset({".txt", ".md", ".py"})
+
+SUPPORTED_PARSE_EXTENSIONS: frozenset[str] = frozenset(
+    {
+        ".pdf",
+        ".docx",
+        ".pptx",
+        ".xlsx",
+        ".hwpx",
+        ".txt",
+        ".md",
+        ".csv",
+        ".py",
+        ".ipynb",
+    }
+)
 
 
 @dataclass
@@ -105,6 +126,178 @@ def extract_pptx_text(path: Path) -> str:
     return "\n\n".join(slides_text)
 
 
+def _xml_localname(tag: str) -> str:
+    return tag.rsplit("}", 1)[-1] if "}" in tag else tag
+
+
+def extract_xlsx_text(path: Path, max_rows_per_sheet: int = 500) -> str:
+    """Extract worksheet text from an .xlsx workbook using Python stdlib zipfile + XML."""
+    sheets_out: list[str] = []
+    with zipfile.ZipFile(path, "r") as zf:
+        names = set(zf.namelist())
+
+        shared_strings: list[str] = []
+        if "xl/sharedStrings.xml" in names:
+            ss_root = ET.fromstring(zf.read("xl/sharedStrings.xml"))
+            for si in ss_root:
+                if _xml_localname(si.tag) != "si":
+                    continue
+                parts = [
+                    elem.text or ""
+                    for elem in si.iter()
+                    if _xml_localname(elem.tag) == "t" and elem.text
+                ]
+                shared_strings.append("".join(parts))
+
+        sheet_targets: list[tuple[str, str]] = []
+        if "xl/workbook.xml" in names:
+            rel_map: dict[str, str] = {}
+            if "xl/_rels/workbook.xml.rels" in names:
+                rels_root = ET.fromstring(zf.read("xl/_rels/workbook.xml.rels"))
+                for rel in rels_root:
+                    if _xml_localname(rel.tag) != "Relationship":
+                        continue
+                    rid = rel.attrib.get("Id", "")
+                    target = rel.attrib.get("Target", "")
+                    if rid and target:
+                        norm = target.lstrip("/")
+                        if not norm.startswith("xl/"):
+                            norm = posixpath.normpath(posixpath.join("xl", norm))
+                        rel_map[rid] = norm
+
+            wb_root = ET.fromstring(zf.read("xl/workbook.xml"))
+            for elem in wb_root.iter():
+                if _xml_localname(elem.tag) != "sheet":
+                    continue
+                sheet_name = elem.attrib.get("name") or "Sheet"
+                rid = next(
+                    (v for k, v in elem.attrib.items() if _xml_localname(k) == "id"),
+                    "",
+                )
+                target_path = rel_map.get(rid)
+                if target_path and target_path in names:
+                    sheet_targets.append((sheet_name, target_path))
+
+        if not sheet_targets:
+            for idx, entry in enumerate(
+                sorted(n for n in names if n.startswith("xl/worksheets/sheet") and n.endswith(".xml")),
+                start=1,
+            ):
+                sheet_targets.append((f"Sheet{idx}", entry))
+
+        for sheet_name, target_path in sheet_targets:
+            sheet_root = ET.fromstring(zf.read(target_path))
+            row_lines: list[str] = []
+            for row_elem in sheet_root.iter():
+                if _xml_localname(row_elem.tag) != "row":
+                    continue
+                if len(row_lines) >= max_rows_per_sheet:
+                    break
+                cells: list[str] = []
+                for cell in row_elem:
+                    if _xml_localname(cell.tag) != "c":
+                        continue
+                    cell_type = cell.attrib.get("t", "")
+                    value = ""
+                    if cell_type == "inlineStr":
+                        value = "".join(
+                            t.text or ""
+                            for t in cell.iter()
+                            if _xml_localname(t.tag) == "t" and t.text
+                        )
+                    else:
+                        v_elem = next(
+                            (child for child in cell if _xml_localname(child.tag) == "v"),
+                            None,
+                        )
+                        raw_v = (v_elem.text or "").strip() if v_elem is not None else ""
+                        if cell_type == "s" and raw_v.isdigit():
+                            idx = int(raw_v)
+                            value = shared_strings[idx] if 0 <= idx < len(shared_strings) else ""
+                        elif cell_type == "b":
+                            value = "TRUE" if raw_v == "1" else "FALSE" if raw_v == "0" else raw_v
+                        else:
+                            value = raw_v
+                    cleaned = value.strip()
+                    if cleaned:
+                        cells.append(cleaned)
+                if cells:
+                    row_lines.append(" | ".join(cells))
+            if row_lines:
+                sheets_out.append(f"[Sheet: {sheet_name}]\n" + "\n".join(row_lines))
+
+    return "\n\n".join(sheets_out)
+
+
+def extract_hwpx_text(path: Path) -> str:
+    """Extract paragraph text from a Korean .hwpx (OWPML ZIP/XML) document."""
+    sections_out: list[str] = []
+    with zipfile.ZipFile(path, "r") as zf:
+        section_entries = sorted(
+            n for n in zf.namelist() if n.startswith("Contents/section") and n.endswith(".xml")
+        )
+        for entry in section_entries:
+            root = ET.fromstring(zf.read(entry))
+            paragraphs: list[str] = []
+            for p_elem in root.iter():
+                if _xml_localname(p_elem.tag) != "p":
+                    continue
+                chunks = [
+                    t.text or ""
+                    for t in p_elem.iter()
+                    if _xml_localname(t.tag) == "t" and t.text
+                ]
+                line = "".join(chunks).strip()
+                if line:
+                    paragraphs.append(line)
+            if paragraphs:
+                sections_out.append("\n".join(paragraphs))
+    return "\n\n".join(sections_out)
+
+
+def extract_plain_text(path: Path, max_chars: int = 200_000) -> str:
+    """Read UTF-8 plain text / Markdown / Python source files."""
+    text = path.read_text(encoding="utf-8-sig", errors="replace").strip()
+    if len(text) > max_chars:
+        return text[:max_chars]
+    return text
+
+
+def extract_csv_text(path: Path, max_rows: int = 500) -> str:
+    """Extract readable rows from a .csv file."""
+    raw = path.read_text(encoding="utf-8-sig", errors="replace")
+    reader = csv.reader(io.StringIO(raw))
+    lines: list[str] = []
+    for row in reader:
+        if len(lines) >= max_rows:
+            break
+        cells = [cell.strip() for cell in row if cell.strip()]
+        if cells:
+            lines.append(" | ".join(cells))
+    return "\n".join(lines)
+
+
+def extract_ipynb_text(path: Path) -> str:
+    """Extract markdown and code cell sources from a Jupyter Notebook (.ipynb)."""
+    data = json.loads(path.read_text(encoding="utf-8-sig", errors="replace"))
+    cells = data.get("cells") or []
+    parts: list[str] = []
+    for idx, cell in enumerate(cells, start=1):
+        if not isinstance(cell, dict):
+            continue
+        cell_type = str(cell.get("cell_type") or "cell").capitalize()
+        source = cell.get("source")
+        if isinstance(source, list):
+            text = "".join(str(line) for line in source).strip()
+        elif isinstance(source, str):
+            text = source.strip()
+        else:
+            text = ""
+        if text:
+            parts.append(f"[{cell_type} {idx}]\n{text}")
+    return "\n\n".join(parts)
+
+
 def extract_text_for_file(path: Path, max_pdf_pages: int = 15) -> str:
     """Dispatch text extraction by file extension."""
     ext = path.suffix.lower()
@@ -114,6 +307,16 @@ def extract_text_for_file(path: Path, max_pdf_pages: int = 15) -> str:
         return extract_docx_text(path)
     if ext == ".pptx":
         return extract_pptx_text(path)
+    if ext == ".xlsx":
+        return extract_xlsx_text(path)
+    if ext == ".hwpx":
+        return extract_hwpx_text(path)
+    if ext == ".csv":
+        return extract_csv_text(path)
+    if ext == ".ipynb":
+        return extract_ipynb_text(path)
+    if ext in _PLAIN_TEXT_EXTENSIONS:
+        return extract_plain_text(path)
     raise ValueError(f"Unsupported extension for document parsing: {ext}")
 
 

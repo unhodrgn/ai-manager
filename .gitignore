@@ -23,10 +23,13 @@ config/token.json
 
 # Runtime state & local database
 data/*.db
+data/*.db.*
 data/*.db-wal
 data/*.db-shm
+data/*.bak
 data/extracted_text/
 data/bot.lock
+data/sync.lock
 
 # Logs
 logs/*.log

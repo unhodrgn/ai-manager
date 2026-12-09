@@ -13,6 +13,8 @@ from src.collectors.lms_auth import AuthExpiredError, LMSAuthManager, LMSAuthSes
 from src.collectors.lms_sync import (
     LMSSyncer,
     convert_to_timezone,
+    is_non_online_assignment,
+    is_submission_completed,
     parse_next_link,
     sanitize_windows_name,
     strip_emojis,
@@ -662,5 +664,124 @@ def test_load_settings_reads_sync_download_extensions_and_filters() -> None:
     assert settings.lms.exclude_name_prefixes == ("비교과", "비정규")
     assert settings.lms.include_course_ids == ()
     assert settings.lms.exclude_course_ids == ()
+    assert settings.lms.show_overdue is False
+    assert settings.lms.urgent_within_hours == 48
+    assert settings.lms.recent_items_days == 7
     for ext in (".pdf", ".pptx", ".docx", ".xlsx", ".zip", ".hwp", ".hwpx"):
         assert ext in settings.lms.allowed_extensions
+
+
+def test_completion_detection_and_non_online_assignment_exclusion(tmp_path: Path) -> None:
+    # Completion detection rules
+    assert is_submission_completed({"submission": {"workflow_state": "submitted"}}) == 1
+    assert is_submission_completed({"submission": {"workflow_state": "graded"}}) == 1
+    assert is_submission_completed({"submission": {"workflow_state": "pending_review"}}) == 1
+    assert is_submission_completed({"submission": {"workflow_state": "unsubmitted", "submitted_at": "2026-12-09T10:00:00Z"}}) == 1
+    assert is_submission_completed({"submission": {"workflow_state": "unsubmitted", "score": 0}}) == 1
+    assert is_submission_completed({"submission": {"workflow_state": "unsubmitted", "score": 18.5}}) == 1
+    assert is_submission_completed({"submission": {"workflow_state": "unsubmitted", "excused": True}}) == 1
+    # Course-wide has_submitted_submissions must NOT mark an unsubmitted user assignment completed
+    assert (
+        is_submission_completed(
+            {
+                "has_submitted_submissions": True,
+                "submission": {
+                    "workflow_state": "unsubmitted",
+                    "submitted_at": None,
+                    "score": None,
+                    "excused": False,
+                },
+            }
+        )
+        == 0
+    )
+
+    # Non-online submission_types rules
+    assert is_non_online_assignment({"submission_types": ["on_paper"]}) is True
+    assert is_non_online_assignment({"submission_types": ["none"]}) is True
+    assert is_non_online_assignment({"submission_types": ["not_graded"]}) is True
+    assert is_non_online_assignment({"submission_types": ["none", "on_paper"]}) is True
+    assert is_non_online_assignment({"submission_types": ["online_upload", "on_paper"]}) is False
+    assert is_non_online_assignment({"submission_types": ["online_upload"]}) is False
+    assert is_non_online_assignment({}) is False
+
+    # End-to-end sync excludes on_paper/none/not_graded (and deletes any stale row)
+    # while marking graded/score!=None/excused as submitted=1
+    settings = _make_settings(tmp_path)
+
+    def responder(method: str, url: str, params: dict | None, stream: bool) -> FakeResponse:
+        if url.endswith("/api/v1/users/self"):
+            return FakeResponse(json_data={"id": 1, "name": "Test Student"})
+        if url.endswith("/api/v1/courses"):
+            return FakeResponse(json_data=[{"id": 101, "name": "Algorithms"}])
+        if url.endswith("/api/v1/courses/101/assignments"):
+            return FakeResponse(
+                json_data=[
+                    {
+                        "id": 601,
+                        "name": "In-Class Paper Quiz",
+                        "due_at": "2026-12-12T10:00:00Z",
+                        "updated_at": "2026-12-09T00:00:00Z",
+                        "submission_types": ["on_paper"],
+                        "submission": {"workflow_state": "unsubmitted"},
+                    },
+                    {
+                        "id": 602,
+                        "name": "Placeholder Attendance",
+                        "due_at": "2026-12-12T10:00:00Z",
+                        "updated_at": "2026-12-09T00:00:00Z",
+                        "submission_types": ["none", "not_graded"],
+                        "submission": {"workflow_state": "unsubmitted"},
+                    },
+                    {
+                        "id": 603,
+                        "name": "Scored Midterm",
+                        "due_at": "2026-12-12T10:00:00Z",
+                        "updated_at": "2026-12-09T00:00:00Z",
+                        "submission_types": ["online_quiz"],
+                        "submission": {"workflow_state": "unsubmitted", "score": 95.0},
+                    },
+                    {
+                        "id": 604,
+                        "name": "Excused Lab",
+                        "due_at": "2026-12-12T10:00:00Z",
+                        "updated_at": "2026-12-09T00:00:00Z",
+                        "submission_types": ["online_upload"],
+                        "submission": {"workflow_state": "unsubmitted", "excused": True},
+                    },
+                    {
+                        "id": 605,
+                        "name": "Active Online HW",
+                        "due_at": "2026-12-12T10:00:00Z",
+                        "updated_at": "2026-12-09T00:00:00Z",
+                        "submission_types": ["online_upload"],
+                        "submission": {"workflow_state": "unsubmitted", "score": None, "excused": False},
+                    },
+                ]
+            )
+        return FakeResponse(json_data=[])
+
+    fake_session = FakeSession(responder)
+    with Database(settings.paths.database) as db:
+        db.initialize()
+        # Seed a stale on_paper row to ensure re-sync cleans it up
+        db.upsert_course("101", "CS101", "Algorithms", "2026-2", tmp_path / "Alg")
+        db.upsert_assignment(
+            assignment_id="601",
+            course_id="101",
+            title="In-Class Paper Quiz",
+            due_at="2026-12-12T19:00:00+09:00",
+            submitted=0,
+            html_url=None,
+            description_raw="",
+            last_updated="2026-12-08T00:00:00+09:00",
+        )
+
+        syncer = LMSSyncer(settings, db=db, auth_manager=_make_auth_manager(settings, fake_session))
+        summary = syncer.sync(dry_run=False)
+        assert summary.assignments_seen == 3
+        assert db.get_assignment("601") is None
+        assert db.get_assignment("602") is None
+        assert db.get_assignment("603")["submitted"] == 1
+        assert db.get_assignment("604")["submitted"] == 1
+        assert db.get_assignment("605")["submitted"] == 0

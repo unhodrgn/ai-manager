@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from scripts import run_sync
 from src.config import AppSettings, GoogleSettings, LMSSettings, PathsSettings, Settings
@@ -35,12 +37,15 @@ def _make_settings(tmp_path: Path) -> Settings:
             download_materials=True,
             max_file_size_mb=50,
             allowed_extensions=(".pdf",),
+            show_overdue=False,
+            urgent_within_hours=48,
+            recent_items_days=7,
         ),
         google=GoogleSettings(),
     )
 
 
-def test_obsidian_dashboard_renders_all_sections_without_touching_user_notes(
+def test_obsidian_dashboard_renders_urgency_first_present_future_only(
     tmp_path: Path,
 ) -> None:
     settings = _make_settings(tmp_path)
@@ -49,38 +54,108 @@ def test_obsidian_dashboard_renders_all_sections_without_touching_user_notes(
     user_note.parent.mkdir(parents=True, exist_ok=True)
     user_note.write_text("# My Personal Note\nDo not touch!", encoding="utf-8")
 
+    tz = ZoneInfo("Asia/Seoul")
+    now_kst = datetime(2026, 12, 10, 9, 0, tzinfo=tz)
+
     with Database(settings.paths.database) as db:
         db.initialize()
         course_dir = vault / "02-Areas" / "알고리즘 (01반)"
         db.upsert_course("101", "CSE201", "알고리즘 (01반)", "2026-2", course_dir)
 
+        # Past/overdue assignment -> MUST be excluded
         db.upsert_assignment(
-            assignment_id="a1",
+            assignment_id="a_overdue",
+            course_id="101",
+            title="Past Overdue HW",
+            due_at=(now_kst - timedelta(hours=3)).isoformat(),
+            submitted=0,
+            html_url="https://canvas.ssu.ac.kr/courses/101/assignments/overdue",
+            description_raw="",
+            last_updated=now_kst.isoformat(),
+        )
+        # Already submitted upcoming assignment -> MUST be excluded
+        db.upsert_assignment(
+            assignment_id="a_submitted",
+            course_id="101",
+            title="Completed Lab",
+            due_at=(now_kst + timedelta(hours=10)).isoformat(),
+            submitted=1,
+            html_url="https://canvas.ssu.ac.kr/courses/101/assignments/sub",
+            description_raw="",
+            last_updated=now_kst.isoformat(),
+        )
+        # Urgent +27h (còn 1d 3h)
+        db.upsert_assignment(
+            assignment_id="a_urgent_2",
+            course_id="101",
+            title="Lab | 2",
+            due_at=(now_kst + timedelta(hours=27)).isoformat(),
+            submitted=0,
+            html_url="https://canvas.ssu.ac.kr/courses/101/assignments/u2",
+            description_raw="",
+            last_updated=now_kst.isoformat(),
+        )
+        # Urgent +5h (còn 5h) — should appear BEFORE Lab | 2
+        db.upsert_assignment(
+            assignment_id="a_urgent_1",
             course_id="101",
             title="Lab | 1",
-            due_at="2020-01-01T23:59:00+09:00",
+            due_at=(now_kst + timedelta(hours=5)).isoformat(),
             submitted=0,
-            html_url="https://canvas.ssu.ac.kr/courses/101/assignments/a1",
+            html_url="https://canvas.ssu.ac.kr/courses/101/assignments/u1",
             description_raw="",
-            last_updated="2026-12-01T00:00:00+09:00",
+            last_updated=now_kst.isoformat(),
         )
+        # Later >48h (+5 days)
         db.upsert_assignment(
-            assignment_id="a2",
+            assignment_id="a_later",
             course_id="101",
-            title="Lab 2",
-            due_at="2099-12-31T23:59:00+09:00",
-            submitted=1,
-            html_url="https://canvas.ssu.ac.kr/courses/101/assignments/a2",
+            title="Final Project",
+            due_at=(now_kst + timedelta(days=5)).isoformat(),
+            submitted=0,
+            html_url="https://canvas.ssu.ac.kr/courses/101/assignments/later",
             description_raw="",
-            last_updated="2026-12-01T00:00:00+09:00",
+            last_updated=now_kst.isoformat(),
         )
+
+        # Recent urgent announcement (2 days ago -> included)
         db.upsert_announcement(
-            announcement_id="ann1",
+            announcement_id="ann_recent",
             course_id="101",
-            title="Midterm Info",
-            posted_at="2026-12-08T14:00:00+09:00",
+            title="Final Exam Room",
+            posted_at=(now_kst - timedelta(days=2)).isoformat(),
             raw_text="Details",
         )
+        db.update_announcement_summary("ann_recent", "- Phòng thi đổi sang 301", True)
+        # Stale announcement (15 days ago -> excluded)
+        db.upsert_announcement(
+            announcement_id="ann_old",
+            course_id="101",
+            title="Stale Old Notice",
+            posted_at=(now_kst - timedelta(days=15)).isoformat(),
+            raw_text="Old",
+        )
+
+        # Recent unread email (1 day ago -> included) + stale email (10 days ago -> excluded)
+        db.upsert_email(
+            email_id="em_recent",
+            sender="prof@ssu.ac.kr",
+            subject="Project Submission Link",
+            received_at=(now_kst - timedelta(days=1)).isoformat(),
+            snippet="Submit by Friday",
+            is_unread=1,
+            fetched_at=now_kst.isoformat(),
+        )
+        db.upsert_email(
+            email_id="em_old",
+            sender="prof@ssu.ac.kr",
+            subject="Stale Old Email",
+            received_at=(now_kst - timedelta(days=10)).isoformat(),
+            snippet="Old mail",
+            is_unread=1,
+            fetched_at=now_kst.isoformat(),
+        )
+
         db.upsert_material(
             material_id="m1",
             course_id="101",
@@ -96,32 +171,43 @@ def test_obsidian_dashboard_renders_all_sections_without_touching_user_notes(
         )
 
         # Dry run must not write LMS_Dashboard.md
-        dry_summary = ObsidianDashboardGenerator(settings, db).generate(dry_run=True)
-        assert dry_summary.deadlines_count == 2
+        dry_summary = ObsidianDashboardGenerator(settings, db).generate(
+            dry_run=True, now=now_kst
+        )
+        assert dry_summary.deadlines_count == 3
+        assert dry_summary.announcements_count == 1
         assert not (vault / "LMS_Dashboard.md").exists()
 
-        summary = ObsidianDashboardGenerator(settings, db).generate(dry_run=False)
+        summary = ObsidianDashboardGenerator(settings, db).generate(
+            dry_run=False, now=now_kst
+        )
         assert summary.status == "SUCCESS"
         assert summary.active_courses_count == 1
-        assert summary.deadlines_count == 2
+        assert summary.deadlines_count == 3
         assert summary.announcements_count == 1
         assert summary.materials_count == 1
 
         content = (vault / "LMS_Dashboard.md").read_text(encoding="utf-8")
-        assert "## Overdue & Upcoming Deadlines" in content
-        assert "Lab \\| 1" in content
-        assert "🔴 Overdue" in content
-        assert "✅ Submitted" in content
-        assert "## Latest Announcements" in content
-        assert "Midterm Info" in content
-        assert "## Downloaded Materials" in content
+        # Excluded items
+        assert "Past Overdue HW" not in content
+        assert "Completed Lab" not in content
+        assert "Stale Old Notice" not in content
+        assert "Stale Old Email" not in content
+        assert "🔴 Overdue" not in content
+
+        # Urgency-first ordering: Lab | 1 (còn 5h) < Lab | 2 (còn 1d 3h) < Final Project (còn 5d)
+        assert "## 🔥 Gấp (Trong 48h & Khẩn cấp)" in content
+        assert "## 📅 Sắp tới (Sau 48h)" in content
+        assert "còn 5h" in content
+        assert "còn 1d 3h" in content
+        assert content.index("Lab \\| 1") < content.index("Lab \\| 2") < content.index("Final Project")
+        assert "Final Exam Room" in content
+        assert "Project Submission Link" in content
         assert "[[02-Areas/알고리즘 (01반)/materials/Week01.pdf|Week01.pdf]]" in content
-        assert "## Sync Metadata" in content
         assert "**Active Courses:** 1" in content
 
-        # User note completely untouched
+        # User note completely untouched & no stray .tmp file
         assert user_note.read_text(encoding="utf-8") == "# My Personal Note\nDo not touch!"
-        # No stray .tmp file left behind
         assert not (vault / ".LMS_Dashboard.md.tmp").exists()
 
 

@@ -7,13 +7,31 @@ import logging
 import re
 import time
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import datetime
 from html import unescape
 from pathlib import Path
 from typing import Any, Callable
 from zoneinfo import ZoneInfo
 
-from src.config import Settings, get_gemini_api_key
+from src.config import Settings
+from src.processors.gemini_client import (
+    GeminiAPIKeyMissingError as GeminiAPIKeyMissingError,
+)
+from src.processors.gemini_client import (
+    RateLimitExhaustedError as RateLimitExhaustedError,
+)
+from src.processors.gemini_client import (
+    build_genai_client as build_genai_client,
+)
+from src.processors.gemini_client import (
+    generate_content_with_retry as generate_content_with_retry,
+)
+from src.processors.gemini_client import (
+    is_rate_limit_error as is_rate_limit_error,
+)
+from src.processors.gemini_client import (
+    is_transient_gemini_error as is_transient_gemini_error,
+)
 from src.storage.db import Database
 
 logger = logging.getLogger(__name__)
@@ -23,14 +41,6 @@ _HTML_TAG_RE = re.compile(r"<[^>]+>")
 _WHITESPACE_RE = re.compile(r"\s+")
 _FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
 _URGENT_TITLE_KEYWORDS = ("긴급", "휴강", "보강")
-
-
-class GeminiAPIKeyMissingError(Exception):
-    """Raised when GEMINI_API_KEY is not configured in config/.env."""
-
-
-class RateLimitExhaustedError(Exception):
-    """Raised when HTTP 429 rate limits persist after exponential backoff retries."""
 
 
 @dataclass
@@ -46,27 +56,6 @@ class SummarizerSummary:
     failed: int = 0
     planned_actions: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
-
-
-def is_rate_limit_error(exc: Exception) -> bool:
-    """Return True if exc represents an HTTP 429 / RESOURCE_EXHAUSTED rate-limit error."""
-    if getattr(exc, "code", None) == 429 or getattr(exc, "status_code", None) == 429:
-        return True
-    resp = getattr(exc, "response", None)
-    if getattr(resp, "status_code", None) == 429:
-        return True
-
-    msg = str(exc).upper()
-    return any(
-        token in msg
-        for token in (
-            "429",
-            "RESOURCE_EXHAUSTED",
-            "RATE LIMIT",
-            "RATE_LIMIT",
-            "TOO MANY REQUESTS",
-        )
-    )
 
 
 def load_prompt(filename: str) -> str:
@@ -103,30 +92,6 @@ def format_due_kst(due_at: str | None, tz_name: str = "Asia/Seoul") -> str:
         return raw
 
 
-def is_deadline_urgent(
-    due_at: str | None,
-    *,
-    now: datetime | None = None,
-    tz_name: str = "Asia/Seoul",
-    within_hours: int = 48,
-) -> bool:
-    """Return True if due_at falls within the next within_hours from now."""
-    if not due_at or not str(due_at).strip():
-        return False
-    raw = str(due_at).strip()
-    normalized = f"{raw[:-1]}+00:00" if raw.endswith("Z") else raw
-    try:
-        tz = ZoneInfo(tz_name)
-        due_dt = datetime.fromisoformat(normalized)
-        if due_dt.tzinfo is None:
-            due_dt = due_dt.replace(tzinfo=tz)
-        due_dt = due_dt.astimezone(tz)
-        ref_now = now.astimezone(tz) if now is not None else datetime.now(tz)
-        return ref_now <= due_dt <= ref_now + timedelta(hours=within_hours)
-    except ValueError:
-        return False
-
-
 def format_vietnamese_summary(
     core_requirement: str,
     due_at_kst: str,
@@ -157,19 +122,6 @@ def _parse_gemini_json(response_text: str) -> dict[str, Any]:
     }
 
 
-def build_genai_client(api_key: str | None = None) -> Any:
-    """Create an official google-genai Client from GEMINI_API_KEY."""
-    resolved_key = (api_key or get_gemini_api_key() or "").strip()
-    if not resolved_key:
-        raise GeminiAPIKeyMissingError(
-            "GEMINI_API_KEY is not set in config/.env. "
-            "Add GEMINI_API_KEY=... to config/.env to enable AI summarization and planning."
-        )
-    from google import genai
-
-    return genai.Client(api_key=resolved_key)
-
-
 class GeminiSummarizer:
     """Summarizes unsummarized LMS announcements and assignments into Vietnamese."""
 
@@ -198,38 +150,22 @@ class GeminiSummarizer:
         from google.genai import types
 
         client = self._get_client()
-        max_retries = max(0, int(self.settings.ai.rate_limit_max_retries))
-        base_backoff = float(self.settings.ai.rate_limit_base_backoff_seconds)
-
-        for attempt in range(max_retries + 1):
-            try:
-                response = client.models.generate_content(
-                    model=self.settings.ai.model,
-                    contents=json.dumps(user_payload, ensure_ascii=False),
-                    config=types.GenerateContentConfig(
-                        system_instruction=system_prompt,
-                        temperature=self.settings.ai.temperature,
-                        response_mime_type="application/json",
-                    ),
-                )
-                return _parse_gemini_json(getattr(response, "text", "") or "")
-            except Exception as exc:
-                if not is_rate_limit_error(exc):
-                    raise
-                if attempt >= max_retries:
-                    raise RateLimitExhaustedError(
-                        f"HTTP 429 rate limit persisted after {max_retries} retries: {exc}"
-                    ) from exc
-                delay = base_backoff * (2**attempt)
-                logger.warning(
-                    "Gemini rate limit (429) hit (attempt %d/%d); retrying in %.1fs...",
-                    attempt + 1,
-                    max_retries,
-                    delay,
-                )
-                self._sleep(delay)
-
-        raise RateLimitExhaustedError("HTTP 429 rate limit retries exhausted.")
+        response = generate_content_with_retry(
+            client,
+            model=self.settings.ai.model,
+            contents=json.dumps(user_payload, ensure_ascii=False),
+            config=types.GenerateContentConfig(
+                system_instruction=system_prompt,
+                temperature=self.settings.ai.temperature,
+                response_mime_type="application/json",
+            ),
+            max_retries=self.settings.ai.rate_limit_max_retries,
+            base_backoff_seconds=self.settings.ai.rate_limit_base_backoff_seconds,
+            transient_base_backoff_seconds=5.0,
+            sleep_fn=self._sleep,
+            operation_label="Gemini summarizer",
+        )
+        return _parse_gemini_json(getattr(response, "text", "") or "")
 
     def summarize_all(self, dry_run: bool = False) -> SummarizerSummary:
         """Summarize unsummarized announcements and assignments idempotently and resumably."""
@@ -243,13 +179,24 @@ class GeminiSummarizer:
             run_id = self.db.start_sync_run("summarize")
 
         try:
-            limit = self.settings.ai.max_summarize_per_run
+            limit = max(0, int(self.settings.ai.max_summarize_per_run))
             tz_name = self.settings.app.timezone
-            announcements = self.db.get_unsummarized_announcements(
-                limit=limit, active_courses_only=True
+            announcements = (
+                self.db.get_unsummarized_announcements(
+                    limit=limit, active_courses_only=True
+                )
+                if limit > 0
+                else []
             )
-            assignments = self.db.get_unsummarized_assignments(
-                limit=limit, active_courses_only=True
+            remaining_budget = max(0, limit - len(announcements))
+            assignments = (
+                self.db.get_unsummarized_assignments(
+                    limit=remaining_budget,
+                    active_courses_only=True,
+                    unsubmitted_only=True,
+                )
+                if remaining_budget > 0
+                else []
             )
 
             if not announcements and not assignments:
@@ -339,13 +286,19 @@ class GeminiSummarizer:
                     summary.errors.append(f"assignment {aid}: {exc}")
                     logger.exception("Failed to summarize assignment %s: %s", aid, exc)
 
+            total_succeeded = (
+                summary.announcements_summarized + summary.assignments_summarized
+            )
+            if summary.failed > 0:
+                summary.status = "PARTIAL_SUCCESS" if total_succeeded > 0 else "FAILED"
+
             if run_id is not None:
                 msg = (
                     f"announcements={summary.announcements_summarized}, "
                     f"assignments={summary.assignments_summarized}, "
                     f"failed={summary.failed}"
                 )
-                self.db.finish_sync_run(run_id, "SUCCESS", msg)
+                self.db.finish_sync_run(run_id, summary.status, msg)
 
             logger.info(
                 "Summarization completed: announcements=%d, assignments=%d, failed=%d",

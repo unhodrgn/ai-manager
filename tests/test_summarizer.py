@@ -305,3 +305,120 @@ def test_summarizer_stops_cleanly_on_persistent_429_and_resumes(tmp_path: Path) 
         assert len(healthy_client.calls) == 2
         assert db.get_announcement("ann2")["ai_summary"] is not None
         assert db.get_announcement("ann3")["ai_summary"] is not None
+
+
+def test_summarizer_retries_transient_503_and_marks_partial_success(tmp_path: Path) -> None:
+    settings = _make_settings(tmp_path)
+    sleep_delays: list[float] = []
+
+    class _ServiceUnavailable503Error(Exception):
+        code = 503
+
+    class _Transient503Client:
+        def __init__(self) -> None:
+            self.calls = 0
+            parent = self
+
+            class _Models:
+                def generate_content(self, *, model: str, contents: str, config: Any) -> _FakeResponse:
+                    parent.calls += 1
+                    payload = json.loads(contents)
+                    if payload["title"] == "Flaky Notice" and parent.calls <= 2:
+                        raise _ServiceUnavailable503Error(
+                            "503 UNAVAILABLE. This model is currently experiencing high demand."
+                        )
+                    if payload["title"] == "Always Broken":
+                        raise _ServiceUnavailable503Error("503 UNAVAILABLE")
+                    return _FakeResponse(
+                        json.dumps(
+                            {
+                                "core_requirement": "Lịch học không thay đổi.",
+                                "next_action": "Tham gia đúng giờ.",
+                                "is_urgent": False,
+                            },
+                            ensure_ascii=False,
+                        )
+                    )
+
+            self.models = _Models()
+
+    with Database(settings.paths.database) as db:
+        db.initialize()
+        db.upsert_course("101", "CS101", "Algorithms", "2026-2", tmp_path / "Alg")
+        db.upsert_announcement(
+            announcement_id="ann_flaky",
+            course_id="101",
+            title="Flaky Notice",
+            posted_at="2026-12-10T09:00:00+09:00",
+            raw_text="Body flaky",
+        )
+        db.upsert_announcement(
+            announcement_id="ann_broken",
+            course_id="101",
+            title="Always Broken",
+            posted_at="2026-12-09T09:00:00+09:00",
+            raw_text="Body broken",
+        )
+
+        client = _Transient503Client()
+        res = GeminiSummarizer(
+            settings=settings,
+            db=db,
+            client=client,
+            sleep_fn=sleep_delays.append,
+        ).summarize_all(dry_run=False)
+
+        assert res.announcements_summarized == 1
+        assert res.failed == 1
+        assert res.status == "PARTIAL_SUCCESS"
+        assert db.get_announcement("ann_flaky")["ai_summary"] is not None
+        assert db.get_announcement("ann_broken")["ai_summary"] is None
+        assert db.get_latest_sync_run("summarize")["status"] == "PARTIAL_SUCCESS"
+        # Flaky Notice: 5s, 10s -> inter-item 4.5s -> Always Broken: 5s, 10s, 20s
+        assert sleep_delays == [5.0, 10.0, 4.5, 5.0, 10.0, 20.0]
+
+
+def test_summarizer_enforces_shared_budget_and_skips_submitted_assignments(
+    tmp_path: Path,
+) -> None:
+    base = _make_settings(tmp_path)
+    settings = Settings(
+        app=base.app,
+        paths=base.paths,
+        lms=base.lms,
+        google=base.google,
+        sync=base.sync,
+        ai=AISettings(
+            model=base.ai.model,
+            max_summarize_per_run=2,
+            request_delay_seconds=0.0,
+        ),
+    )
+    fake_client = FakeGenAIClient()
+
+    with Database(settings.paths.database) as db:
+        db.initialize()
+        db.upsert_course("101", "CS101", "Algorithms", "2026-2", tmp_path / "Alg")
+        db.upsert_announcement("ann1", "101", "Ann 1", "2026-12-10T09:00:00+09:00", "Body 1")
+        # Already submitted assignment -> skipped to save Gemini quota
+        db.upsert_assignment(
+            "a_done", "101", "Done HW", "2026-12-11T23:59:00+09:00", 1, None, "Done", "2026-12-10T08:00:00+09:00"
+        )
+        db.upsert_assignment(
+            "a_open_1", "101", "Open HW 1", "2026-12-12T23:59:00+09:00", 0, None, "Open 1", "2026-12-10T08:00:00+09:00"
+        )
+        db.upsert_assignment(
+            "a_open_2", "101", "Open HW 2", "2026-12-13T23:59:00+09:00", 0, None, "Open 2", "2026-12-10T08:00:00+09:00"
+        )
+
+        res = GeminiSummarizer(
+            settings=settings, db=db, client=fake_client, sleep_fn=lambda _: None
+        ).summarize_all(dry_run=False)
+
+        # Shared budget=2 -> 1 announcement + 1 open assignment (a_done skipped, a_open_2 deferred)
+        assert res.announcements_summarized == 1
+        assert res.assignments_summarized == 1
+        assert len(fake_client.calls) == 2
+        assert db.get_assignment("a_done")["description_summary"] is None
+        assert db.get_assignment("a_open_1")["description_summary"] is not None
+        assert db.get_assignment("a_open_2")["description_summary"] is None

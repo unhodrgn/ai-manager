@@ -30,12 +30,15 @@ def main() -> int:
         max_bytes=settings.app.log_max_bytes,
         backup_count=settings.app.log_backup_count,
     )
+    # Prevent Telegram Bot Token in HTTP request URLs from being logged in plaintext.
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
 
     try:
         with BotPidLock(settings.paths.bot_lock_file):
             app = build_application(settings)
             logger.info("Starting Personal AI Manager Telegram bot polling...")
-            app.run_polling(drop_pending_updates=True)
+            app.run_polling(drop_pending_updates=True, bootstrap_retries=-1)
         return 0
     except BotAlreadyRunningError as exc:
         logger.warning("%s", exc)

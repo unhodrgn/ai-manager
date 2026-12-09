@@ -88,10 +88,12 @@ class GmailSyncer:
         settings: Settings,
         db: Database | None,
         service: Any | None = None,
+        interactive_auth: bool | None = None,
     ) -> None:
         self.settings = settings
         self.db = db
         self._service = service
+        self._interactive_auth = interactive_auth
 
     def _get_service(self) -> Any:
         if self._service is None:
@@ -101,6 +103,7 @@ class GmailSyncer:
                 credentials_path=self.settings.paths.google_credentials,
                 token_path=self.settings.paths.google_token,
                 scopes=GOOGLE_SCOPES,
+                interactive=self._interactive_auth,
             )
             self._service = build("gmail", "v1", credentials=creds, cache_discovery=False)
         return self._service

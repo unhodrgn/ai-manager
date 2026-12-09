@@ -4,14 +4,25 @@ from __future__ import annotations
 
 import json
 import logging
+import time as time_mod
 from datetime import date, datetime, time, timedelta
-from typing import Any
+from typing import Any, Callable
 from zoneinfo import ZoneInfo
 
-from src.collectors.gcal_sync import GCalSyncer, GoogleCredentialsMissingError
+from src.collectors.gcal_sync import (
+    GCalSyncer,
+    GoogleAuthExpiredError,
+    GoogleCredentialsMissingError,
+)
 from src.config import Settings
-from src.processors.summarizer import build_genai_client, load_prompt
-from src.storage.db import Database
+from src.processors.gemini_client import build_genai_client, generate_content_with_retry
+from src.processors.summarizer import load_prompt
+from src.storage.db import (
+    Database,
+    filter_active_calendar_events,
+    format_remaining_time,
+    parse_iso_in_tz,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -24,6 +35,18 @@ def _parse_target_date(target_date: date | str | None, tz_name: str) -> date:
     return date.fromisoformat(str(target_date).strip())
 
 
+def _round_up_minutes(dt: datetime, step_minutes: int = 5) -> datetime:
+    """Round dt up to the next multiple of step_minutes (leaving exact boundaries unchanged)."""
+    if step_minutes <= 1:
+        return dt.replace(second=0, microsecond=0)
+    if dt.second == 0 and dt.microsecond == 0 and dt.minute % step_minutes == 0:
+        return dt
+    base = dt.replace(second=0, microsecond=0)
+    rem = base.minute % step_minutes
+    add_mins = (step_minutes - rem) if rem != 0 else step_minutes
+    return base + timedelta(minutes=add_mins)
+
+
 def compute_free_blocks(
     target_date: date,
     busy_events: list[dict[str, Any]],
@@ -32,11 +55,17 @@ def compute_free_blocks(
     workday_start_hour: int = 9,
     workday_end_hour: int = 22,
     min_block_minutes: int = 30,
+    not_before: datetime | None = None,
 ) -> list[dict[str, Any]]:
-    """Compute available KST free time blocks inside workday bounds."""
+    """Compute available KST free time blocks inside workday bounds (optionally clamped by not_before)."""
     tz = ZoneInfo(tz_name)
     window_start = datetime.combine(target_date, time(hour=workday_start_hour), tzinfo=tz)
     window_end = datetime.combine(target_date, time(hour=workday_end_hour), tzinfo=tz)
+
+    if not_before is not None:
+        clamped_now = _round_up_minutes(not_before.astimezone(tz), step_minutes=5)
+        if clamped_now > window_start:
+            window_start = clamped_now
 
     if window_end <= window_start:
         return []
@@ -111,11 +140,20 @@ class DailyPlanner:
         db: Database,
         gcal_syncer: GCalSyncer | None = None,
         client: Any | None = None,
+        now_fn: Callable[[], datetime] | None = None,
+        sleep_fn: Callable[[float], None] = time_mod.sleep,
     ) -> None:
         self.settings = settings
         self.db = db
-        self.gcal_syncer = gcal_syncer or GCalSyncer(settings=settings, db=db)
+        self.gcal_syncer = gcal_syncer or GCalSyncer(
+            settings=settings, db=db, interactive_auth=False
+        )
         self._client = client
+        self._now_fn = now_fn or (lambda: datetime.now(ZoneInfo(self.settings.app.timezone)))
+        self._sleep = sleep_fn
+
+    def _now_kst(self) -> datetime:
+        return self._now_fn().astimezone(ZoneInfo(self.settings.app.timezone))
 
     def _get_client(self) -> Any:
         if self._client is None:
@@ -128,7 +166,7 @@ class DailyPlanner:
         try:
             events = self.gcal_syncer.get_events_for_date(target_date)
             return events, None
-        except GoogleCredentialsMissingError as exc:
+        except (GoogleCredentialsMissingError, GoogleAuthExpiredError) as exc:
             logger.warning("Google Calendar unavailable for planner: %s", exc)
             return [], str(exc)
         except Exception as exc:
@@ -137,61 +175,74 @@ class DailyPlanner:
 
     def _collect_db_context(self, target_date: date) -> dict[str, Any]:
         tz_name = self.settings.app.timezone
-        tz = ZoneInfo(tz_name)
-        now_kst = datetime.now(tz)
-        horizon = now_kst + timedelta(days=14)
+        now_kst = self._now_kst()
+        urgent_hours = self.settings.lms.urgent_within_hours
+        recent_days = self.settings.lms.recent_items_days
+        urgent_cutoff = now_kst + timedelta(hours=urgent_hours)
 
-        deadlines: list[dict[str, Any]] = []
-        for row in self.db.get_assignments_with_due_dates(active_courses_only=True):
-            if int(row["submitted"] or 0) == 1:
-                continue
+        urgent_deadlines: list[dict[str, Any]] = []
+        upcoming_deadlines: list[dict[str, Any]] = []
+        for row in self.db.get_upcoming_deadlines(
+            now=now_kst,
+            tz_name=tz_name,
+            days_ahead=14,
+            show_overdue=self.settings.lms.show_overdue,
+            active_courses_only=True,
+        ):
             due_raw = str(row["due_at"])
-            is_overdue = False
-            include = True
-            try:
-                due_dt = datetime.fromisoformat(due_raw)
-                if due_dt.tzinfo is None:
-                    due_dt = due_dt.replace(tzinfo=tz)
-                due_dt = due_dt.astimezone(tz)
-                is_overdue = due_dt < now_kst
-                include = due_dt <= horizon
-            except ValueError:
-                pass
-            if not include:
+            due_dt = parse_iso_in_tz(due_raw, tz_name)
+            if due_dt is None:
                 continue
-            deadlines.append(
-                {
-                    "course": row["course_name"] or row["course_id"],
-                    "title": row["title"],
-                    "due_at_kst": due_raw,
-                    "is_overdue": is_overdue,
-                    "summary": row["description_summary"],
-                    "html_url": row["html_url"],
-                }
-            )
+            is_urgent = due_dt <= urgent_cutoff
+            entry = {
+                "course": row["course_name"] or row["course_id"],
+                "title": row["title"],
+                "due_at_kst": due_raw,
+                "is_urgent": is_urgent,
+                "remaining_time": format_remaining_time(due_dt, now_kst),
+                "hours_remaining": round((due_dt - now_kst).total_seconds() / 3600.0, 1),
+                "summary": row["description_summary"],
+                "html_url": row["html_url"],
+            }
+            if is_urgent:
+                urgent_deadlines.append(entry)
+            else:
+                upcoming_deadlines.append(entry)
 
         urgent_anns = self.db.get_latest_announcements(
-            limit=10, active_courses_only=True, urgent_only=True
+            limit=10,
+            active_courses_only=True,
+            urgent_only=True,
+            max_age_days=recent_days,
+            now=now_kst,
+            tz_name=tz_name,
         )
         recent_anns = self.db.get_latest_announcements(
-            limit=10, active_courses_only=True, urgent_only=False
+            limit=10,
+            active_courses_only=True,
+            urgent_only=False,
+            max_age_days=recent_days,
+            now=now_kst,
+            tz_name=tz_name,
         )
         seen_ann_ids: set[str] = set()
+        urgent_anns_ctx: list[dict[str, Any]] = []
         announcements_ctx: list[dict[str, Any]] = []
         for row in [*urgent_anns, *recent_anns]:
             aid = str(row["id"])
             if aid in seen_ann_ids:
                 continue
             seen_ann_ids.add(aid)
-            announcements_ctx.append(
-                {
-                    "course": row["course_name"] or row["course_id"],
-                    "title": row["title"],
-                    "posted_at": row["posted_at"],
-                    "is_urgent": bool(row["is_urgent"]),
-                    "summary": row["ai_summary"],
-                }
-            )
+            item = {
+                "course": row["course_name"] or row["course_id"],
+                "title": row["title"],
+                "posted_at": row["posted_at"],
+                "is_urgent": bool(row["is_urgent"]),
+                "summary": row["ai_summary"],
+            }
+            announcements_ctx.append(item)
+            if item["is_urgent"]:
+                urgent_anns_ctx.append(item)
 
         emails_ctx = [
             {
@@ -201,11 +252,23 @@ class DailyPlanner:
                 "is_unread": bool(row["is_unread"]),
                 "snippet": row["snippet"],
             }
-            for row in self.db.get_recent_emails(limit=10)
+            for row in self.db.get_recent_emails(
+                limit=10,
+                max_age_days=recent_days,
+                now=now_kst,
+                tz_name=tz_name,
+            )
         ]
+        urgent_unread_emails = [e for e in emails_ctx if e["is_unread"]]
 
         return {
-            "pending_deadlines": deadlines,
+            "current_time_kst": now_kst.isoformat(),
+            "urgent_within_hours": urgent_hours,
+            "urgent_deadlines": urgent_deadlines,
+            "urgent_announcements": urgent_anns_ctx,
+            "urgent_unread_emails": urgent_unread_emails,
+            "upcoming_deadlines": upcoming_deadlines,
+            "pending_deadlines": [*urgent_deadlines, *upcoming_deadlines],
             "announcements": announcements_ctx[:15],
             "recent_emails": emails_ctx,
         }
@@ -215,13 +278,19 @@ class DailyPlanner:
 
         system_prompt = load_prompt(prompt_file)
         client = self._get_client()
-        response = client.models.generate_content(
+        response = generate_content_with_retry(
+            client,
             model=self.settings.ai.model,
             contents=json.dumps(context, ensure_ascii=False, indent=2),
             config=types.GenerateContentConfig(
                 system_instruction=system_prompt,
                 temperature=self.settings.ai.temperature,
             ),
+            max_retries=self.settings.ai.rate_limit_max_retries,
+            base_backoff_seconds=self.settings.ai.rate_limit_base_backoff_seconds,
+            transient_base_backoff_seconds=5.0,
+            sleep_fn=self._sleep,
+            operation_label="Gemini planner",
         )
         return (getattr(response, "text", "") or "").strip()
 
@@ -232,10 +301,16 @@ class DailyPlanner:
     ) -> str:
         """Generate a grounded Morning Brief in Vietnamese and save to SQLite daily_briefs."""
         tz_name = self.settings.app.timezone
+        now_kst = self._now_kst()
         resolved_date = _parse_target_date(target_date, tz_name)
         date_str = resolved_date.isoformat()
 
-        busy_events, calendar_warning = self._get_calendar_schedule(resolved_date)
+        raw_busy_events, calendar_warning = self._get_calendar_schedule(resolved_date)
+        busy_events = (
+            filter_active_calendar_events(raw_busy_events, now_kst, tz_name)
+            if resolved_date == now_kst.date()
+            else raw_busy_events
+        )
         free_blocks = compute_free_blocks(
             resolved_date,
             busy_events,
@@ -243,6 +318,7 @@ class DailyPlanner:
             workday_start_hour=self.settings.ai.workday_start_hour,
             workday_end_hour=self.settings.ai.workday_end_hour,
             min_block_minutes=self.settings.ai.min_free_block_minutes,
+            not_before=now_kst if resolved_date == now_kst.date() else None,
         )
         db_ctx = self._collect_db_context(resolved_date)
 
@@ -268,11 +344,17 @@ class DailyPlanner:
     ) -> str:
         """Generate a grounded Evening Review in Vietnamese and save to SQLite daily_briefs."""
         tz_name = self.settings.app.timezone
+        now_kst = self._now_kst()
         resolved_date = _parse_target_date(target_date, tz_name)
         tomorrow_date = resolved_date + timedelta(days=1)
         date_str = resolved_date.isoformat()
 
-        today_events, cal_warn_today = self._get_calendar_schedule(resolved_date)
+        raw_today_events, cal_warn_today = self._get_calendar_schedule(resolved_date)
+        today_events = (
+            filter_active_calendar_events(raw_today_events, now_kst, tz_name)
+            if resolved_date == now_kst.date()
+            else raw_today_events
+        )
         tomorrow_events, cal_warn_tomorrow = self._get_calendar_schedule(tomorrow_date)
         tomorrow_free = compute_free_blocks(
             tomorrow_date,
