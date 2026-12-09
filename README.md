@@ -1,5 +1,6 @@
 # Personal AI Manager
 
+[![Windows CI](https://github.com/unhodrgn/ai-manager/actions/workflows/ci.yml/badge.svg)](https://github.com/unhodrgn/ai-manager/actions/workflows/ci.yml)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![Platform: Windows 11](https://img.shields.io/badge/Platform-Windows%2011-0078D4?logo=windows11&logoColor=white)](https://www.microsoft.com/windows)
 [![Storage: SQLite](https://img.shields.io/badge/Storage-SQLite%20SSOT-003B57?logo=sqlite&logoColor=white)](https://sqlite.org/)
@@ -116,8 +117,8 @@ ai-manager/
 
 ### 1. Create Virtual Environment & Install Dependencies
 ```powershell
-git clone https://github.com/<your-username>/personal-ai-manager.git
-Set-Location personal-ai-manager
+git clone https://github.com/unhodrgn/ai-manager.git
+Set-Location ai-manager
 
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
