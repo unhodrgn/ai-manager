@@ -1,0 +1,40 @@
+# Python virtual environments & caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Secrets & local configuration (never commit)
+config/.env
+config/settings.yaml
+config/google_credentials.json
+config/google_token.json
+config/token.json
+*.secret
+*.pem
+*.key
+
+# Runtime state & local database
+data/*.db
+data/*.db-wal
+data/*.db-shm
+data/extracted_text/
+data/bot.lock
+
+# Logs
+logs/*.log
+logs/*.log.*
+
+# OS & editor artifacts
+Thumbs.db
+desktop.ini
+.DS_Store
+.vscode/
+.idea/

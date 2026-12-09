@@ -1,0 +1,78 @@
+app:
+  timezone: "Asia/Seoul"
+  log_level: "INFO"
+  log_file: 'logs\app.log'
+  log_max_bytes: 5242880
+  log_backup_count: 5
+
+paths:
+  obsidian_vault: 'C:\Path\To\Your\ObsidianVault'
+  obsidian_areas_dir: '02-Areas'
+  obsidian_dashboard_file: 'LMS_Dashboard.md'
+  database: 'data\state.db'
+  google_credentials: 'config\google_credentials.json'
+  google_token: 'config\google_token.json'
+  extracted_text_dir: 'data\extracted_text'
+  bot_lock_file: 'data\bot.lock'
+
+lms:
+  base_url: "https://canvas.ssu.ac.kr"
+  only_favorites: true
+  exclude_name_prefixes:
+    - "비교과"
+    - "비정규"
+  include_course_ids: []
+  exclude_course_ids: []
+  request_timeout_seconds: 30
+  per_page: 100
+  announcements_lookback_days: 180
+  download_materials: true
+  max_file_size_mb: 100
+
+sync:
+  max_pdf_pages_for_ai: 15
+  download_extensions:
+    - ".pdf"
+    - ".pptx"
+    - ".ppt"
+    - ".docx"
+    - ".doc"
+    - ".xlsx"
+    - ".xls"
+    - ".hwp"
+    - ".hwpx"
+    - ".txt"
+    - ".md"
+    - ".zip"
+    - ".py"
+    - ".ipynb"
+    - ".csv"
+
+google:
+  calendar_name: "LMS Deadlines"
+  default_event_duration_minutes: 60
+  gmail_sender_domains:
+    - "ssu.ac.kr"
+  gmail_keywords:
+    - "과제"
+    - "시험"
+    - "공지"
+    - "휴강"
+    - "보강"
+    - "강의"
+    - "syllabus"
+    - "assignment"
+    - "exam"
+  gmail_lookback_days: 30
+  gmail_max_results: 50
+
+ai:
+  model: "gemini-3.5-flash-lite"
+  temperature: 0.2
+  max_summarize_per_run: 100
+  request_delay_seconds: 4.5
+  rate_limit_max_retries: 3
+  rate_limit_base_backoff_seconds: 15.0
+  workday_start_hour: 9
+  workday_end_hour: 22
+  min_free_block_minutes: 30
